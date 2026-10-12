@@ -8,6 +8,16 @@ sparse matrix. Outputs to a dense vector y[i]. This is because cuSPARSE produces
 a dense output, so we designed Nacho's SpMV kernel to similarly produce a dense
 output vector.
 
+Correctness is checked against a float64 reference computed from the same CSC(A)
+arrays (see _reference), not against any of the float32 implementations. SpMV is a
+contraction: each y[i] sums its row's products in whatever order an implementation
+visits them (with atomics, not even the same order run to run), so like the spgemm
+benchmark this does not expect the implementations to agree bit for bit. Unlike
+spgemm, y is dense, so there is no sparsity structure to compare instead; the values
+are checked with a tolerance scaled by the magnitude of the terms each y[i] sums,
+sum_j |A[i,j] x[j]|. A tolerance scaled by |y[i]| fails rows where large terms cancel,
+because the rounding error stays proportional to the terms while y[i] does not.
+
     python benchmarks/spmv_dense_x.py --start 0 --end 1300
 """
 
@@ -26,17 +36,46 @@ from common.csr import to_baseline_csr
 # every later iteration would see less memory than the one before.
 SKIP_INDICES = frozenset()
 
+# A result is correct if every y[i] is within RTOL * sum_j |A[i,j] x[j]| + ATOL of the
+# float64 reference. float32 rounds each operation by at most ~6e-8 of the running
+# magnitude; 1e-5 leaves room for long rows summed in any order.
+RTOL = 1e-5
+ATOL = 1e-6
 
-def dense_failure_reason(result, reference):
-    """Print the largest difference between two dense results."""
-    error = (result - reference).abs()
-    index = error.argmax().item()
-    print(
-        f"  max error at {index}: "
-        f"nacho={result[index]}  "
-        f"ref={reference[index]}  "
-        f"abs_error={error[index]}"
+
+def _reference(A_csr_t, x):
+    """float64 (y, sum_j |A[i,j] x[j]|) computed directly from CSR(A^T) == CSC(A): every
+    stored A[i,j] contributes A[i,j] * x[j] to y[i]."""
+    k, m = A_csr_t.shape
+    crow = A_csr_t.crow_indices()
+    column = torch.repeat_interleave(
+        torch.arange(k, device="cuda"), crow[1:] - crow[:-1]
     )
+    rows = A_csr_t.col_indices().long()
+    terms = A_csr_t.values().double() * x.double()[column]
+    y = torch.zeros(m, dtype=torch.float64, device="cuda").index_add_(0, rows, terms)
+    bound = torch.zeros(m, dtype=torch.float64, device="cuda").index_add_(
+        0, rows, terms.abs()
+    )
+    return y, bound
+
+
+def dense_correct(label, result, reference):
+    """Whether a dense result is within tolerance of the reference everywhere; if not,
+    print the entry furthest outside it."""
+    y_ref, bound = reference
+    tolerance = RTOL * bound + ATOL
+    excess = (result.double() - y_ref).abs() - tolerance
+    if bool((excess <= 0).all()):
+        return True
+    index = excess.argmax().item()
+    print(
+        f"  {label} max error at {index}: "
+        f"result={result[index]}  "
+        f"ref={y_ref[index]}  "
+        f"tolerance={tolerance[index]}"
+    )
+    return False
 
 
 def dense_vector(length, device="cuda"):
@@ -98,13 +137,13 @@ def _measure_pair(A_coo, x_torch, launch):
     # ------------------------------------------------------------------
     # PyTorch
     # ------------------------------------------------------------------
-    reference, torch_ms = _time_product(
+    result_torch, torch_ms = _time_product(
         "torch", lambda: torch.sparse.mm(A_torch, x_matrix)
     )
 
     # PyTorch returns an (m, 1) column vector. Flatten it to match Nacho's (m,) output.
-    if reference is not None:
-        reference = reference.squeeze(1)
+    if result_torch is not None:
+        result_torch = result_torch.squeeze(1)
 
     # ------------------------------------------------------------------
     # cuSPARSE
@@ -136,51 +175,36 @@ def _measure_pair(A_coo, x_torch, launch):
     # Correctness
     # ------------------------------------------------------------------
 
+    reference = _reference(A_csr_t, x_torch)
     correct = True
 
-    # Nacho vs PyTorch
-    if result_nacho is not None and reference is not None:
-        # default tolerances  atol=1e-8
-        nacho_correct = torch.allclose(
-            result_nacho,
-            reference,
-            rtol=1e-4,
-            atol=1e-5,
-        )
+    # Nacho vs reference
+    if result_nacho is not None:
+        nacho_correct = dense_correct("nacho", result_nacho, reference)
         print(f"  nacho     {nacho_ms:.4f} ms   correct={nacho_correct}")
-        print(f"  torch     {torch_ms:.4f} ms   speedup={torch_ms/nacho_ms:.3f}x")
-        if not nacho_correct:
-            dense_failure_reason(result_nacho, reference)
-
         correct &= nacho_correct
 
-    # cuSPARSE vs PyTorch
-    if result_cusparse is not None and reference is not None:
-        cusparse_correct = torch.allclose(
-            # default tolerances: rtol=1e-5, atol=1e-8
-            result_cusparse,
-            reference,
-            rtol=1e-4,
-            atol=1e-5,
-        )
-        print(f"  cusparse  {cusparse_ms:.4f} ms   speedup={cusparse_ms/nacho_ms:.3f}x")
-        if not cusparse_correct:
-            dense_failure_reason(result_cusparse, reference)
+    # PyTorch vs reference
+    if result_torch is not None:
+        torch_correct = dense_correct("torch", result_torch, reference)
+        if result_nacho is not None:
+            print(f"  torch     {torch_ms:.4f} ms   speedup={torch_ms/nacho_ms:.3f}x")
+        correct &= torch_correct
 
+    # cuSPARSE vs reference
+    if result_cusparse is not None:
+        cusparse_correct = dense_correct("cusparse", result_cusparse, reference)
+        if result_nacho is not None:
+            print(
+                f"  cusparse  {cusparse_ms:.4f} ms   speedup={cusparse_ms/nacho_ms:.3f}x"
+            )
         correct &= cusparse_correct
 
-    # LBS vs PyTorch.
-    if result_lbs is not None and reference is not None:
-        lbs_correct = torch.allclose(
-            result_lbs,
-            reference,
-            rtol=1e-4,
-            atol=1e-5,
-        )
-        print(f"  lbs       {lbs_ms:.4f} ms   speedup={lbs_ms/nacho_ms:.3f}x")
-        if not lbs_correct:
-            dense_failure_reason(result_lbs, reference)
-
+    # LBS vs reference
+    if result_lbs is not None:
+        lbs_correct = dense_correct("lbs", result_lbs, reference)
+        if result_nacho is not None:
+            print(f"  lbs       {lbs_ms:.4f} ms   speedup={lbs_ms/nacho_ms:.3f}x")
         correct &= lbs_correct
 
     del (
@@ -192,6 +216,7 @@ def _measure_pair(A_coo, x_torch, launch):
         x_torch,
         x_matrix,
         reference,
+        result_torch,
         result_cusparse,
         result_lbs,
         result_nacho,
