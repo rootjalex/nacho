@@ -150,7 +150,7 @@ void test() {
 
     // A is CSC, so each column j scatters its contributions into y(i). Inference would
     // make y sparse in i (i is sparse in A); store it dense instead.
-    Kernel("spmv")
+    Kernel("spmv_dense_x")
         .expr(Sum::make("j", a_csc_ji * x_dense_j))
         .result_format(d)
         .targets({Target::GPU})

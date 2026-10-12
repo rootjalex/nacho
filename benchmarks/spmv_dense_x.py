@@ -8,7 +8,7 @@ sparse matrix. Outputs to a dense vector y[i]. This is because cuSPARSE produces
 a dense output, so we designed Nacho's SpMV kernel to similarly produce a dense
 output vector.
 
-    python benchmarks/spmv.py --start 0 --end 1300
+    python benchmarks/spmv_dense_x.py --start 0 --end 1300
 """
 
 import torch
@@ -88,7 +88,7 @@ def _measure_pair(A_coo, x_torch, launch):
     # ------------------------------------------------------------------
 
     result_nacho, nacho_ms = _time_product(
-        "nacho", lambda: nacho.gpu_spmv_f32(A_nacho, x_nacho, *launch)
+        "nacho", lambda: nacho.gpu_spmv_dense_x_f32(A_nacho, x_nacho, *launch)
     )
 
     # Extract Nacho output values as a PyTorch (m,) tensor
@@ -113,7 +113,7 @@ def _measure_pair(A_coo, x_torch, launch):
     # output as a (m,) tensor
     result_cusparse, cusparse_ms = _time_product(
         "cusparse",
-        lambda: nacho.gpu_spmv_cusparse_f32(
+        lambda: nacho.gpu_spmv_dense_x_cusparse_f32(
             A_cusparse,
             x_torch,
         ),
@@ -126,7 +126,7 @@ def _measure_pair(A_coo, x_torch, launch):
     # Same CSC(A) operands as cuSPARSE; output as a (m,) tensor
     result_lbs, lbs_ms = _time_product(
         "lbs",
-        lambda: nacho.gpu_spmv_lbs_f32(
+        lambda: nacho.gpu_spmv_dense_x_lbs_f32(
             A_cusparse,
             x_torch,
         ),
@@ -251,7 +251,7 @@ def benchmark_spmv(start, end, save_and_plot=True):
     # Plotting and summarizing results
     if save_and_plot:
         plot_scatter(
-            f"spmv_gpu_{start}-{end}",
+            f"spmv_dense_x{start}-{end}",
             nnz_totals,
             "nnz(A)",
             nacho=nacho_runtimes,

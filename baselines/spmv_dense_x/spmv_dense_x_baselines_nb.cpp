@@ -1,12 +1,13 @@
 #include "baseline_types.h"
-#include "spmv/spmv_baselines.h"
+#include "spmv_dense_x/spmv_dense_x_baselines.h"
 
 namespace nacho {
 namespace baselines {
 
 namespace {
 
-ArrayGPU<float> gpu_spmv_cusparse(const CSRGpu &a, const ArrayGPU<float> &x) {
+ArrayGPU<float> gpu_spmv_dense_x_cusparse(const CSRGpu &a,
+                                          const ArrayGPU<float> &x) {
 
     float *y = nullptr;
 
@@ -15,7 +16,7 @@ ArrayGPU<float> gpu_spmv_cusparse(const CSRGpu &a, const ArrayGPU<float> &x) {
     const int32_t k = a.shape.data()[0];
     const int32_t m = a.shape.data()[1];
 
-    gpu_spmv_cusparse_f32(
+    gpu_spmv_dense_x_cusparse_f32(
         m, k,
         const_cast<int32_t *>(a.indptr.data()),  // CSC column offsets
         const_cast<int32_t *>(a.indices.data()), // CSC row indices
@@ -25,12 +26,13 @@ ArrayGPU<float> gpu_spmv_cusparse(const CSRGpu &a, const ArrayGPU<float> &x) {
         y                                        // output vector y
     );
 
-    // y was allocated by gpu_spmv_cusparse_f32.
+    // y was allocated by gpu_spmv_dense_x_cusparse_f32.
     // Adopt that GPU allocation and return it as an ArrayGPU<float>.
     return adopt_gpu<float>(y, static_cast<size_t>(m));
 }
 
-ArrayGPU<float> gpu_spmv_lbs(const CSRGpu &a, const ArrayGPU<float> &x) {
+ArrayGPU<float> gpu_spmv_dense_x_lbs(const CSRGpu &a,
+                                     const ArrayGPU<float> &x) {
 
     float *y = nullptr;
 
@@ -38,20 +40,20 @@ ArrayGPU<float> gpu_spmv_lbs(const CSRGpu &a, const ArrayGPU<float> &x) {
     const int32_t k = a.shape.data()[0];
     const int32_t m = a.shape.data()[1];
 
-    gpu_spmv_lbs_f32(m, k, const_cast<int32_t *>(a.indptr.data()),
-                     const_cast<int32_t *>(a.indices.data()),
-                     const_cast<float *>(a.values.data()),
-                     static_cast<int64_t>(a.values.shape(0)),
-                     const_cast<float *>(x.data()), y);
+    gpu_spmv_dense_x_lbs_f32(m, k, const_cast<int32_t *>(a.indptr.data()),
+                             const_cast<int32_t *>(a.indices.data()),
+                             const_cast<float *>(a.values.data()),
+                             static_cast<int64_t>(a.values.shape(0)),
+                             const_cast<float *>(x.data()), y);
 
     return adopt_gpu<float>(y, static_cast<size_t>(m));
 }
 
 } // namespace
 
-void register_spmv_baselines(nb::module_ &m) {
-    m.def("gpu_spmv_cusparse_f32", &gpu_spmv_cusparse);
-    m.def("gpu_spmv_lbs_f32", &gpu_spmv_lbs);
+void register_spmv_dense_x_baselines(nb::module_ &m) {
+    m.def("gpu_spmv_dense_x_cusparse_f32", &gpu_spmv_dense_x_cusparse);
+    m.def("gpu_spmv_dense_x_lbs_f32", &gpu_spmv_dense_x_lbs);
 }
 
 } // namespace baselines

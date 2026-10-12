@@ -5,7 +5,7 @@
 // atomic add. Work per thread is constant regardless of column length skew.
 
 #include "cuda_utils/cuda_utils.h"
-#include "spmv/spmv_baselines.h"
+#include "spmv_dense_x/spmv_dense_x_baselines.h"
 
 #include <cuda_runtime.h>
 
@@ -47,8 +47,8 @@ __global__ void spmv_lbs_kernel(int k, const int *__restrict__ colOffs,
 
 } // namespace
 
-void gpu_spmv_lbs_f32(int m, int k, int *colOffsA, int *rowIndsA, float *ValsA,
-                      int64_t nnzA, float *x, float *&y) {
+void gpu_spmv_dense_x_lbs_f32(int m, int k, int *colOffsA, int *rowIndsA,
+                              float *ValsA, int64_t nnzA, float *x, float *&y) {
 
     const cudaStream_t stream = 0;
 

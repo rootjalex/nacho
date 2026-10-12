@@ -1,7 +1,7 @@
 // cuSPARSE sparse matrix vector product, the vendor-library comparison point.
 
 #include "cuda_utils/cuda_utils.h"
-#include "spmv/spmv_baselines.h"
+#include "spmv_dense_x/spmv_dense_x_baselines.h"
 
 #include <cuda_runtime.h>
 #include <cusparse.h>
@@ -10,8 +10,9 @@
 // subsequent calls
 static cusparseHandle_t handle = nullptr;
 
-void gpu_spmv_cusparse_f32(int m, int k, int *colOffsA, int *rowIndsA,
-                           float *ValsA, int64_t nnzA, float *x, float *&y) {
+void gpu_spmv_dense_x_cusparse_f32(int m, int k, int *colOffsA, int *rowIndsA,
+                                   float *ValsA, int64_t nnzA, float *x,
+                                   float *&y) {
 
     const cudaStream_t stream = 0;
     // const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();

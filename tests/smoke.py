@@ -230,13 +230,13 @@ def case_sssmm(device):
     return from_csr_result(result), (a @ b).multiply(c)
 
 
-def case_spmv(device):
+def case_spmv_dense_x(device):
     """y = A x with A in CSC: each column j scatters into a dense y. The kernel's CSC layout
     is the CSR class over transposed data, so A is passed as the CSR of its transpose."""
     a = random_csr(ROWS, COLS)
     x = RNG.random(COLS).astype(np.float32)
     dense_vector = nacho.DenseVector_cpu if device == "cpu" else nacho.DenseVector_gpu
-    result = kernel("spmv", device)(
+    result = kernel("spmv_dense_x", device)(
         nacho.to_csr(as_torch_csr(a.T.tocsr()), device),
         dense_vector(torch.from_numpy(x).to(device), torch.tensor([COLS], dtype=torch.int32)))
     return buffer(result.values), a @ x
@@ -301,7 +301,7 @@ CASES = [
     ("coo3d_add", case_coo3d_add),
     ("inner_prod", case_inner_prod),
     ("inner_prod_coo", case_inner_prod_coo),
-    ("spmv", case_spmv),
+    ("spmv_dense_x", case_spmv_dense_x),
     ("spgemm", case_spgemm),
     ("sssmm", case_sssmm),
 ]
