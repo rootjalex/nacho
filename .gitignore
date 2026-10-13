@@ -50,3 +50,4 @@ __pycache__/
 # MacOS debug symbol files
 *.dSYM/
 .DS_Store
+/build_system/
