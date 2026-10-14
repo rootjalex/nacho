@@ -512,14 +512,28 @@ namespace backend {
                 // values can only be allocated once every coordinate level (sparse or dense) has
                 // been settled, i.e. once we've processed the last level of the result tensor.
                 if (tensor_level == tensor.end_tensor_level() - 1) {
+                    // An empty result still has every entry of its trailing dense levels
+                    // (e.g. a dense output vector), all zero. Its sparse lengths are already
+                    // zero here, so the extent is only nonzero for those; keep at least one
+                    // entry so there is a buffer to hand back.
+                    llir::lExpr values_bytes = value_t_size * (is_dummy_allocation
+                        ? llir::lSelect::make(
+                              llir::lBinOp::make(llir::lBinOp::Lt, size_multiplier, llir::lConst::make(1)),
+                              llir::lConst::make(1), size_multiplier)
+                        : size_multiplier);
                     stmts.emplace_back(
                         this->generate_single_memory_allocation_statement(
                             tensor.get_values_field(),
                             value_t_ptr,
-                            value_t_size * (is_dummy_allocation ? llir::lConst::make(1) : size_multiplier),
+                            values_bytes,
                             false
                         )
                     );
+                    if (is_dummy_allocation) {
+                        stmts.emplace_back(
+                            this->generate_zero_range_statement(tensor.get_values_field(), values_bytes)
+                        );
+                    }
                 }
             }
         }
