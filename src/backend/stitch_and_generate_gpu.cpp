@@ -8,11 +8,20 @@ namespace {
 // The contraction stage of ESC algorithm, one entry per emitted line. `$...$` are substituted with the
 // tensors' actual field names.
 //
+// With has_outer, a dense level sits outside the reduced one: it segments the sort by row and
+// gives the output its offsets. Without one (e.g. SpMSpV, whose output is a single sparse level)
+// the whole intermediate is a single segment and the output has no offsets.
 //
-// TODO(atharvac) : this needs to be generalized for any kind of scatter reduction
-// not just dense-sparse-sparse to dense-sparse
-const std::vector<std::string> &scatter_reduction_lines() {
-    static const std::vector<std::string> lines = {
+// TODO(atharvac): generalize to any scatter reduction. Supported so far: one summed
+// reduced loop, at most one dense level outside it and exactly one sparse level inside
+// it (spgemm/sssmm: dense-sparse-sparse -> dense-sparse; SpMSpV: sparse-sparse -> sparse).
+std::vector<std::string> scatter_reduction_lines(bool has_outer) {
+    std::vector<std::string> lines;
+    auto add = [&lines](std::initializer_list<const char *> chunk) {
+        lines.insert(lines.end(), chunk.begin(), chunk.end());
+    };
+
+    add({
         "",
         "// Contract $REDUCED$ out of $TEMP$.",
         "{",
@@ -22,12 +31,22 @@ const std::vector<std::string> &scatter_reduction_lines() {
         "",
         "  if (contract_products == 0) {",
         "    $OUT_LENGTH$ = 0;",
-        "    cudaMallocAsync((void**)&$OUT_OFFSETS$, sizeof(index_t) * (contract_rows + 1), stream);",
-        "    cudaMemsetAsync($OUT_OFFSETS$, 0, sizeof(index_t) * (contract_rows + 1), stream);",
+    });
+    if (has_outer) {
+        add({
+            "    cudaMallocAsync((void**)&$OUT_OFFSETS$, sizeof(index_t) * (contract_rows + 1), stream);",
+            "    cudaMemsetAsync($OUT_OFFSETS$, 0, sizeof(index_t) * (contract_rows + 1), stream);",
+        });
+    }
+    add({
         "    cudaMallocAsync((void**)&$OUT_INDICES$, sizeof(index_t) * 1, stream);",
         "    cudaMallocAsync((void**)&$OUT_VALUES$, sizeof(value_t) * 1, stream);",
         "    ",
-        "    cudaFreeAsync($REDUCED_OFFSETS$, stream);",
+    });
+    if (has_outer) {
+        add({"    cudaFreeAsync($REDUCED_OFFSETS$, stream);"});
+    }
+    add({
         "    cudaFreeAsync($REDUCED_INDICES$, stream);",
         "    cudaFreeAsync($INNER_OFFSETS$, stream);",
         "    cudaFreeAsync($INNER_INDICES$, stream);",
@@ -77,13 +96,24 @@ const std::vector<std::string> &scatter_reduction_lines() {
         "    void* contract_scratch = (void*)(base + offset);",
         "",
         "    // 1. Build segment boundaries directly using your policy and transform",
-        "    const index_t* contract_inner_offsets = $INNER_OFFSETS$;",
-        "    thrust::transform(contract_policy,",
-        "                      $REDUCED_OFFSETS$, $REDUCED_OFFSETS$ + (contract_rows + 1),",
-        "                      contract_segments,",
-        "                      [contract_inner_offsets] __device__ (index_t position) {",
-        "                        return contract_inner_offsets[position];",
-        "                      });",
+    });
+    if (has_outer) {
+        add({
+            "    const index_t* contract_inner_offsets = $INNER_OFFSETS$;",
+            "    thrust::transform(contract_policy,",
+            "                      $REDUCED_OFFSETS$, $REDUCED_OFFSETS$ + (contract_rows + 1),",
+            "                      contract_segments,",
+            "                      [contract_inner_offsets] __device__ (index_t position) {",
+            "                        return contract_inner_offsets[position];",
+            "                      });",
+        });
+    } else {
+        add({
+            "    thrust::fill_n(contract_policy, contract_segments, 1, (index_t)0);",
+            "    thrust::fill_n(contract_policy, contract_segments + 1, 1, contract_products);",
+        });
+    }
+    add({
         "",
         "    // Segmented Sort",
         "    cub::DoubleBuffer<index_t> d_keys($INNER_INDICES$, contract_keys_alt);",
@@ -108,15 +138,25 @@ const std::vector<std::string> &scatter_reduction_lines() {
         "    $OUT_LENGTH$ = total_unique;",
         "",
         "    // Output Allocation",
-        "    cudaMallocAsync((void**)&$OUT_OFFSETS$, sizeof(index_t) * (contract_rows + 1), stream);",
+    });
+    if (has_outer) {
+        add({"    cudaMallocAsync((void**)&$OUT_OFFSETS$, sizeof(index_t) * (contract_rows + 1), stream);"});
+    }
+    add({
         "    cudaMallocAsync((void**)&$OUT_INDICES$, sizeof(index_t) * (total_unique > 0 ? total_unique : 1), stream);",
         "    cudaMallocAsync((void**)&$OUT_VALUES$, sizeof(value_t) * (total_unique > 0 ? total_unique : 1), stream);",
         "    cudaMemsetAsync($OUT_VALUES$, 0, sizeof(value_t) * (total_unique > 0 ? total_unique : 1), stream);",
         "",
         "    // Extract Row Offsets",
-        "    int grid_rows_k = (contract_rows + 1 + threads_per_block - 1) / threads_per_block;",
-        "    extract_offsets_kernel<<<grid_rows_k, threads_per_block, 0, stream>>>(",
-        "        contract_segments, out_indices, contract_rows, contract_products, total_unique, $OUT_OFFSETS$);",
+    });
+    if (has_outer) {
+        add({
+            "    int grid_rows_k = (contract_rows + 1 + threads_per_block - 1) / threads_per_block;",
+            "    extract_offsets_kernel<<<grid_rows_k, threads_per_block, 0, stream>>>(",
+            "        contract_segments, out_indices, contract_rows, contract_products, total_unique, $OUT_OFFSETS$);",
+        });
+    }
+    add({
         "",
         "    // Custom Segmented Sum (replaces thrust::reduce_by_key)",
         "    if (total_unique > 0) {",
@@ -125,7 +165,11 @@ const std::vector<std::string> &scatter_reduction_lines() {
         "    }",
         "",
         "    // Cleanup",
-        "    cudaFreeAsync($REDUCED_OFFSETS$, stream);",
+    });
+    if (has_outer) {
+        add({"    cudaFreeAsync($REDUCED_OFFSETS$, stream);"});
+    }
+    add({
         "    cudaFreeAsync($REDUCED_INDICES$, stream);",
         "    cudaFreeAsync($INNER_OFFSETS$, stream);",
         "    cudaFreeAsync($INNER_INDICES$, stream);",
@@ -133,7 +177,7 @@ const std::vector<std::string> &scatter_reduction_lines() {
         "    cudaFreeAsync(contract_pool, stream);",
         "  }",
         "}",
-    };
+    });
     return lines;
 }
 
@@ -211,45 +255,56 @@ const std::vector<std::string> &scatter_reduction_lines() {
             }
             (loop < reduced_loop ? outer_loops : inner_loops).push_back(loop);
         }
-        internal_assert(outer_loops.size() == 1 && inner_loops.size() == 1)
-            << "Kernel '" << name << "': scatter reduction needs exactly one level on each "
-            << "side of the reduced one";
+        internal_assert(outer_loops.size() <= 1 && inner_loops.size() == 1)
+            << "Kernel '" << name << "': scatter reduction needs at most one level outside "
+            << "the reduced one and exactly one inside it";
+        const bool has_outer = !outer_loops.empty();
 
-        const TensorIndex outer = temp.loop_index(outer_loops.front());
         const TensorIndex reduced = temp.loop_index(reduced_loop);
         const TensorIndex inner = temp.loop_index(inner_loops.front());
-        internal_assert(!temp.is_sparse(temp.loop_num_to_tensor_level(outer_loops.front())))
+        internal_assert(!has_outer || !temp.is_sparse(temp.loop_num_to_tensor_level(outer_loops.front())))
             << "Kernel '" << name << "': scatter reduction needs a dense outermost level";
+        // The contraction sorts the inner level's indices within segments read off its
+        // offsets, and writes the output's inner level as indices plus a length.
+        internal_assert(temp.is_compressed(inner) && out.is_compressed(inner))
+            << "Kernel '" << name << "': scatter reduction needs the level after the reduced "
+            << "one to be compressed";
 
         auto field = [](const TensorLowerer &tensor, const std::string &member) {
             return tensor.tensor_name + "." + member;
         };
 
         // The emitted block reads and writes only these, plus `stream` and the two structs.
-        const std::map<std::string, std::string> substitutions = {
-            {"$ROWS$", field(temp, temp.get_size_field_name(outer))},
+        // Without an outer level the intermediate is contracted as a single row.
+        std::map<std::string, std::string> substitutions = {
+            {"$ROWS$", "1"},
             {"$PRODUCTS$", field(temp, temp.get_length_field_name(inner))},
-            {"$REDUCED_OFFSETS$", field(temp, temp.get_offsets_field_name(reduced))},
             {"$REDUCED_INDICES$", field(temp, temp.get_indices_field_name(reduced))},
             {"$INNER_OFFSETS$", field(temp, temp.get_offsets_field_name(inner))},
             {"$INNER_INDICES$", field(temp, temp.get_indices_field_name(inner))},
             {"$TEMP_VALUES$", field(temp, temp.get_values_field_name())},
-            {"$OUT_OFFSETS$", field(out, out.get_offsets_field_name(inner))},
             {"$OUT_INDICES$", field(out, out.get_indices_field_name(inner))},
             {"$OUT_LENGTH$", field(out, out.get_length_field_name(inner))},
             {"$OUT_VALUES$", field(out, out.get_values_field_name())},
             {"$REDUCED$", reduced.str()},
             {"$TEMP$", temp.tensor_name},
         };
+        if (has_outer) {
+            const TensorIndex outer = temp.loop_index(outer_loops.front());
+            substitutions["$ROWS$"] = field(temp, temp.get_size_field_name(outer));
+            substitutions["$REDUCED_OFFSETS$"] = field(temp, temp.get_offsets_field_name(reduced));
+            substitutions["$OUT_OFFSETS$"] = field(out, out.get_offsets_field_name(inner));
+        }
 
-        for (const std::string &line : scatter_reduction_lines()) {
-            std::string emitted = line;
+        for (std::string emitted : scatter_reduction_lines(has_outer)) {
             for (const auto &[placeholder, replacement] : substitutions) {
                 for (size_t at = emitted.find(placeholder); at != std::string::npos;
                      at = emitted.find(placeholder, at + replacement.size())) {
                     emitted.replace(at, placeholder.size(), replacement);
                 }
             }
+            internal_assert(emitted.find('$') == std::string::npos)
+                << "Kernel '" << name << "': unsubstituted placeholder in `" << emitted << "`";
             main_func.body.emplace_back(llir::RawStmt::make(emitted));
         }
     }
