@@ -34,13 +34,13 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
     });
     if (has_outer) {
         add({
-            "    cudaMallocAsync((void**)&$OUT_OFFSETS$, sizeof(index_t) * (contract_rows + 1), stream);",
+            "    NACHO_CUDA_MALLOC(&$OUT_OFFSETS$, sizeof(index_t) * (contract_rows + 1), stream);",
             "    cudaMemsetAsync($OUT_OFFSETS$, 0, sizeof(index_t) * (contract_rows + 1), stream);",
         });
     }
     add({
-        "    cudaMallocAsync((void**)&$OUT_INDICES$, sizeof(index_t) * 1, stream);",
-        "    cudaMallocAsync((void**)&$OUT_VALUES$, sizeof(value_t) * 1, stream);",
+        "    NACHO_CUDA_MALLOC(&$OUT_INDICES$, sizeof(index_t) * 1, stream);",
+        "    NACHO_CUDA_MALLOC(&$OUT_VALUES$, sizeof(value_t) * 1, stream);",
         "    ",
     });
     if (has_outer) {
@@ -82,7 +82,7 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
         "        256 + scratch_bytes;",
         "",
         "    void* contract_pool = nullptr;",
-        "    cudaMallocAsync(&contract_pool, pool_bytes, stream);",
+        "    NACHO_CUDA_MALLOC(&contract_pool, pool_bytes, stream);",
         "    char* base = (char*)contract_pool;",
         "    size_t offset = 0;",
         "",
@@ -140,11 +140,11 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
         "    // Output Allocation",
     });
     if (has_outer) {
-        add({"    cudaMallocAsync((void**)&$OUT_OFFSETS$, sizeof(index_t) * (contract_rows + 1), stream);"});
+        add({"    NACHO_CUDA_MALLOC(&$OUT_OFFSETS$, sizeof(index_t) * (contract_rows + 1), stream);"});
     }
     add({
-        "    cudaMallocAsync((void**)&$OUT_INDICES$, sizeof(index_t) * (total_unique > 0 ? total_unique : 1), stream);",
-        "    cudaMallocAsync((void**)&$OUT_VALUES$, sizeof(value_t) * (total_unique > 0 ? total_unique : 1), stream);",
+        "    NACHO_CUDA_MALLOC(&$OUT_INDICES$, sizeof(index_t) * (total_unique > 0 ? total_unique : 1), stream);",
+        "    NACHO_CUDA_MALLOC(&$OUT_VALUES$, sizeof(value_t) * (total_unique > 0 ? total_unique : 1), stream);",
         "    cudaMemsetAsync($OUT_VALUES$, 0, sizeof(value_t) * (total_unique > 0 ? total_unique : 1), stream);",
         "",
         "    // Extract Row Offsets",
@@ -229,10 +229,11 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
     }
 
     llir::lStmt StitchAndGenerateGPU::generate_single_memory_allocation_statement(llir::lExpr address, llir::lType pointer_type, llir::lExpr size, bool register_for_free) {
+        // NACHO_CUDA_MALLOC (nacho_kernel_utils.h) casts to void** for cudaMallocAsync and
+        // throws, naming the buffer, if the allocation fails.
         return llir::BaseExpr::make(
-            llir::lFunctionCall::make("cudaMallocAsync", {
-                // cudaMallocAsync takes void**; the typed fields need an explicit cast.
-                llir::Cast::make(llir::Generic_t::make("void**"), llir::lAddress::make(address)),
+            llir::lFunctionCall::make("NACHO_CUDA_MALLOC", {
+                llir::lAddress::make(address),
                 size,
                 cuda_stream_var
             })
