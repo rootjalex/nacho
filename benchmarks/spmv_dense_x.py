@@ -1,6 +1,5 @@
-"""Sparse matrix vector multiplication: the generated kernel against:
+"""Sparse matrix vector multiplication on CSC(A): the generated kernel against:
 - cuSPARSE
-- pyTorch's SpMV
 - hand-written load-balanced search (LBS) kernel.
 
 Contracts j out of a[i,j] * b[j]. This is a column-major format traversal of the
@@ -94,10 +93,11 @@ def _time_product(label, run):
 
 
 def _measure_pair(A_coo, x_torch, launch):
-    """Time nacho and pyTorch on one product and report whether they agree."""
+    """Time nacho, cuSPARSE and LBS on one product and check each against the
+    reference."""
 
     # ------------------------------------------------------------------
-    # Matrix/vector representations for Nacho, cuSPARSE, and pyTorch
+    # Matrix/vector representations for Nacho and cuSPARSE
     # ------------------------------------------------------------------
 
     # Change COO(A) to CSR(A^T) to represent CSC(A) for Nacho
@@ -113,15 +113,6 @@ def _measure_pair(A_coo, x_torch, launch):
     # Nacho: Convert torch dense vector to nacho DenseVector_gpu
     x_nacho = nacho.to_dense_vector(x_torch, "cuda")
 
-    # PyTorch: Change COO(A) to CSC(A)
-    A_torch = A_coo.to_sparse_csc()
-
-    # torch.sparse.mm expects a 2D tensor, so we unsqueeze the vector to make
-    # it a column vector and then squeeze the result back to a 1D tensor.
-    # We don't include this in the timing because it's not part of the actual
-    # SpMV operation.
-    x_matrix = x_torch.unsqueeze(1)
-
     # ------------------------------------------------------------------
     # Nacho
     # ------------------------------------------------------------------
@@ -133,17 +124,6 @@ def _measure_pair(A_coo, x_torch, launch):
     # Extract Nacho output values as a PyTorch (m,) tensor
     if result_nacho is not None:
         result_nacho = result_nacho.values
-
-    # ------------------------------------------------------------------
-    # PyTorch
-    # ------------------------------------------------------------------
-    result_torch, torch_ms = _time_product(
-        "torch", lambda: torch.sparse.mm(A_torch, x_matrix)
-    )
-
-    # PyTorch returns an (m, 1) column vector. Flatten it to match Nacho's (m,) output.
-    if result_torch is not None:
-        result_torch = result_torch.squeeze(1)
 
     # ------------------------------------------------------------------
     # cuSPARSE
@@ -184,13 +164,6 @@ def _measure_pair(A_coo, x_torch, launch):
         print(f"  nacho     {nacho_ms:.4f} ms   correct={nacho_correct}")
         correct &= nacho_correct
 
-    # PyTorch vs reference
-    if result_torch is not None:
-        torch_correct = dense_correct("torch", result_torch, reference)
-        if result_nacho is not None:
-            print(f"  torch     {torch_ms:.4f} ms   speedup={torch_ms/nacho_ms:.3f}x")
-        correct &= torch_correct
-
     # cuSPARSE vs reference
     if result_cusparse is not None:
         cusparse_correct = dense_correct("cusparse", result_cusparse, reference)
@@ -210,24 +183,21 @@ def _measure_pair(A_coo, x_torch, launch):
     del (
         A_csr_t,
         A_nacho,
-        A_torch,
         A_cusparse,
         x_nacho,
         x_torch,
-        x_matrix,
         reference,
-        result_torch,
         result_cusparse,
         result_lbs,
         result_nacho,
     )
     # flush_gpu_state()
-    return (nacho_ms, cusparse_ms, lbs_ms, torch_ms, correct)
+    return (nacho_ms, cusparse_ms, lbs_ms, correct)
 
 
 def benchmark_spmv(start, end, save_and_plot=True):
-    """Nacho vs pyTorch on a sweep of sparse matrices. Returns a list of
-    (matrix, nacho_ms, torch_ms, correct)."""
+    """Nacho vs cuSPARSE and LBS on a sweep of sparse matrices. Returns the indices
+    of the matrices that failed."""
 
     launch = launch_args("cuda")
     df = matrix_list()
@@ -235,18 +205,16 @@ def benchmark_spmv(start, end, save_and_plot=True):
     (
         nnz_totals,
         nacho_runtimes,
-        pytorch_runtimes,
         cusparse_runtimes,
         lbs_runtimes,
         failed,
-    ) = ([], [], [], [], [], [])
+    ) = ([], [], [], [], [])
 
-    def record(nnz, nacho_ms, cusparse_ms, lbs_ms, pytorch_ms, correct, index):
+    def record(nnz, nacho_ms, cusparse_ms, lbs_ms, correct, index):
         nnz_totals.append(nnz)
         nacho_runtimes.append(nacho_ms)
         cusparse_runtimes.append(cusparse_ms)
         lbs_runtimes.append(lbs_ms)
-        pytorch_runtimes.append(pytorch_ms)
         if not correct:
             print(f"  FAILED at {index}")
             failed.append(index)
@@ -261,14 +229,12 @@ def benchmark_spmv(start, end, save_and_plot=True):
 
         # We start with a COO representation of the matrix because it's the most
         # general and can be converted to any other format. We then convert it
-        # to the appropriate formats for Nacho, cuSPARSE, and PyTorch.
+        # to the appropriate formats for Nacho and cuSPARSE.
         A_coo = parse_matrix(df.iloc[i]["name"], return_coo=True)
         x = dense_vector(A_coo.shape[1], device="cuda")
 
-        nacho_ms, cusparse_ms, lbs_ms, pytorch_ms, correct = _measure_pair(
-            A_coo, x, launch
-        )
-        record(A_coo._nnz(), nacho_ms, cusparse_ms, lbs_ms, pytorch_ms, correct, i)
+        nacho_ms, cusparse_ms, lbs_ms, correct = _measure_pair(A_coo, x, launch)
+        record(A_coo._nnz(), nacho_ms, cusparse_ms, lbs_ms, correct, i)
 
         del A_coo, x
         # flush_gpu_state()
@@ -282,22 +248,7 @@ def benchmark_spmv(start, end, save_and_plot=True):
             nacho=nacho_runtimes,
             cusparse=cusparse_runtimes,
             lbs=lbs_runtimes,
-            pytorch=pytorch_runtimes,
         )
-
-    # Nacho vs PyTorch
-    both = [
-        (n, c)
-        for n, c in zip(nacho_runtimes, pytorch_runtimes)
-        if n is not None and c is not None
-    ]
-    summarize(
-        f"gpu spmv {start}-{end}",
-        [n for n, _ in both],
-        "pyTorch",
-        [c for _, c in both],
-        failed,
-    )
 
     # Nacho vs cuSPARSE
     both = [
@@ -329,7 +280,6 @@ def benchmark_spmv(start, end, save_and_plot=True):
 
     print(
         f"  incomplete: nacho {sum(t is None for t in nacho_runtimes)}, "
-        f"pytorch {sum(t is None for t in pytorch_runtimes)}, "
         f"cuSPARSE {sum(t is None for t in cusparse_runtimes)}, "
         f"LBS {sum(t is None for t in lbs_runtimes)}, "
         f"of {len(nnz_totals)} products"
