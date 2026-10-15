@@ -154,13 +154,10 @@ def _measure_pair(A_csr_t, x_torch, launch):
     # LBS
     # ------------------------------------------------------------------
 
-    # Same CSC(A) operands as cuSPARSE; output as a (m,) tensor
+    # Same CSC(A) operands as cuSPARSE, on nacho's grid; output as a (m,) tensor
     result_lbs, lbs_ms = _time_product(
         "lbs",
-        lambda: nacho.gpu_spmv_dense_x_lbs_f32(
-            A_cusparse,
-            x_torch,
-        ),
+        lambda: nacho.gpu_spmv_dense_x_lbs_f32(A_cusparse, x_torch, *launch),
     )
 
     # ------------------------------------------------------------------

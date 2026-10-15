@@ -32,7 +32,9 @@ ArrayGPU<float> gpu_spmv_dense_x_cusparse(const CSRGpu &a,
 }
 
 ArrayGPU<float> gpu_spmv_dense_x_lbs(const CSRGpu &a,
-                                     const ArrayGPU<float> &x) {
+                                     const ArrayGPU<float> &x,
+                                     int32_t num_blocks,
+                                     int32_t threads_per_block) {
 
     float *y = nullptr;
 
@@ -44,7 +46,8 @@ ArrayGPU<float> gpu_spmv_dense_x_lbs(const CSRGpu &a,
                              const_cast<int32_t *>(a.indices.data()),
                              const_cast<float *>(a.values.data()),
                              static_cast<int64_t>(a.values.shape(0)),
-                             const_cast<float *>(x.data()), y);
+                             const_cast<float *>(x.data()), y, num_blocks,
+                             threads_per_block);
 
     return adopt_gpu<float>(y, static_cast<size_t>(m));
 }
@@ -53,7 +56,9 @@ ArrayGPU<float> gpu_spmv_dense_x_lbs(const CSRGpu &a,
 
 void register_spmv_dense_x_baselines(nb::module_ &m) {
     m.def("gpu_spmv_dense_x_cusparse_f32", &gpu_spmv_dense_x_cusparse);
-    m.def("gpu_spmv_dense_x_lbs_f32", &gpu_spmv_dense_x_lbs);
+    m.def("gpu_spmv_dense_x_lbs_f32", &gpu_spmv_dense_x_lbs, nb::arg("a"),
+          nb::arg("x"), nb::arg("num_blocks") = 256,
+          nb::arg("threads_per_block") = 256);
 }
 
 } // namespace baselines

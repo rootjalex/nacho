@@ -12,7 +12,9 @@ void gpu_spmv_dense_x_cusparse_f32(int m, int k, int *colOffsA, int *rowIndsA,
                                    float *ValsA, int64_t nnzA, float *x,
                                    float *&y);
 
-// Load-balanced search: one thread per nonzero, binary search for the owning
-// column, atomic add into y.
+// Load-balanced search on a num_blocks x threads_per_block grid: the threads
+// stride over the nonzeros, binary search for each one's column, and atomically
+// add into y.
 void gpu_spmv_dense_x_lbs_f32(int m, int k, int *colOffsA, int *rowIndsA,
-                              float *ValsA, int64_t nnzA, float *x, float *&y);
+                              float *ValsA, int64_t nnzA, float *x, float *&y,
+                              int num_blocks, int threads_per_block);
