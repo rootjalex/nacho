@@ -209,7 +209,10 @@ namespace backend {
             }
         };
 
-        empty_out(result_tensor, previous_sparse_intersection);
+        // A reduction never returns result_tensor, so it needs no empty stand-in.
+        if (!has_reduction()) {
+            empty_out(result_tensor, previous_sparse_intersection);
+        }
         if (has_reduction()) {
             // The contraction never runs on this path, so the output is built here instead,
             // over all of its levels rather than only those past this intersection.
@@ -219,6 +222,11 @@ namespace backend {
         llir::lStmt long_lived_frees = generate_long_lived_free_statements();
         if (long_lived_frees.defined()) {
             early_termination_stmts.emplace_back(long_lived_frees);
+        }
+        // Neither reduction reaches the point that releases these on this path.
+        llir::lStmt staged_frees = generate_free_statements(staged_temp_allocations);
+        if (staged_frees.defined()) {
+            early_termination_stmts.emplace_back(staged_frees);
         }
 
         early_termination_stmts.emplace_back(
