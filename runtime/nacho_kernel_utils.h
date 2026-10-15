@@ -21,6 +21,9 @@
 #include <cuda/std/tuple>
 #include <cuda_runtime.h>
 
+#include <stdexcept>
+#include <string>
+
 // Contracting a scatter reduction sorts the products and sums runs of equal keys.
 #include <thrust/copy.h>
 #include <thrust/execution_policy.h>
@@ -40,6 +43,27 @@ template <typename T>
 __device__ inline void nacho_atomic_add(T *address, T value) {
     atomicAdd(address, value);
 }
+
+// Every generated device allocation goes through NACHO_CUDA_MALLOC. An unchecked failure
+// leaves the pointer unset, and the kernel that writes through it then reports an illegal
+// address, which also poisons the CUDA context; this throws first, naming the buffer.
+inline void nacho_cuda_malloc(void **address, size_t bytes, cudaStream_t stream,
+                              const char *buffer, const char *file, int line) {
+    const cudaError_t error = cudaMallocAsync(address, bytes, stream);
+    if (error != cudaSuccess) {
+        (void)cudaGetLastError();  // an allocation failure is not sticky; clear it
+        size_t free_bytes = 0, total_bytes = 0;
+        cudaMemGetInfo(&free_bytes, &total_bytes);
+        throw std::runtime_error(
+            std::string("nacho: cudaMallocAsync of ") + std::to_string(bytes) + " bytes for " +
+            buffer + " failed at " + file + ":" + std::to_string(line) + ": " +
+            cudaGetErrorString(error) + " (" + std::to_string(free_bytes >> 20) + " of " +
+            std::to_string(total_bytes >> 20) + " MiB free)");
+    }
+}
+
+#define NACHO_CUDA_MALLOC(address, bytes, stream) \
+    nacho_cuda_malloc((void **)(address), (bytes), (stream), #address, __FILE__, __LINE__)
 
 #else
 
