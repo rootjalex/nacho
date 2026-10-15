@@ -15,7 +15,11 @@ namespace backend {
         bool operands_intersected_at_current
     ) {
         if(compute_kernel.defined()) {
-            llir::lStmt result_tensor_allocations = this->generate_result_tensor_allocations(result_tensor, previous_previous_sparse_intersection, previous_sparse_intersection);
+            // When reducing, these staged coordinates are read by later kernels and never
+            // returned; staged_temp_allocations says where they are freed.
+            llir::lStmt result_tensor_allocations = this->generate_result_tensor_allocations(
+                result_tensor, previous_previous_sparse_intersection, previous_sparse_intersection,
+                false, has_reduction() ? &staged_temp_allocations : nullptr);
             if (result_tensor_allocations.defined()) {
                 main_func.body.emplace_back(result_tensor_allocations);
             }
@@ -79,6 +83,15 @@ namespace backend {
             llir::lStmt free_stmt = this->generate_memory_free_statements(LoopNum(forall_list.size() - 1));
             if (free_stmt.defined()) {
                 main_func.body.emplace_back(free_stmt);
+            }
+
+            // That was the last kernel to read the coordinates earlier intersections staged in
+            // the temporary. A scatter reduction's contraction still reads and then frees them.
+            if (append_reduction) {
+                llir::lStmt staged_frees = generate_free_statements(staged_temp_allocations);
+                if (staged_frees.defined()) {
+                    main_func.body.emplace_back(staged_frees);
+                }
             }
 
             // A scatter reduction leaves result_tensor holding one entry per reduced
@@ -244,12 +257,12 @@ namespace backend {
         return llir::Generic_t::make(output_tensor().get_struct_name() + "<index_t, value_t>");
     }
 
-    llir::lStmt StitchAndGenerate::generate_long_lived_free_statements() {
-        if (long_lived_allocations.empty()) {
+    llir::lStmt StitchAndGenerate::generate_free_statements(const std::vector<llir::lExpr> &addresses) {
+        if (addresses.empty()) {
             return llir::lStmt();
         }
         std::vector<llir::lStmt> free_stmts;
-        for (const llir::lExpr &address : long_lived_allocations) {
+        for (const llir::lExpr &address : addresses) {
             free_stmts.emplace_back(generate_free_statement(address));
         }
         return llir::Sequence::make(free_stmts);
@@ -437,8 +450,14 @@ namespace backend {
     // and values shrink to one element because the levels' lengths are all zero and nothing
     // indexes them, but the offsets keep their full extent: a consumer still walks all of
     // them, so they are allocated in full and zeroed to read back as empty everywhere.
-    llir::lStmt StitchAndGenerate::generate_result_tensor_allocations(const TensorLowerer &tensor, LoopNum previous_sparse_intersection, LoopNum current_sparse_intersection, bool is_dummy_allocation) {
+    llir::lStmt StitchAndGenerate::generate_result_tensor_allocations(const TensorLowerer &tensor, LoopNum previous_sparse_intersection, LoopNum current_sparse_intersection, bool is_dummy_allocation, std::vector<llir::lExpr> *allocated) {
         std::vector<llir::lStmt> stmts;
+        auto allocate = [&](llir::lExpr address, llir::lType pointer_type, llir::lExpr bytes) {
+            if (allocated) {
+                allocated->push_back(address);
+            }
+            return this->generate_single_memory_allocation_statement(address, pointer_type, bytes, false);
+        };
         llir::lType index_t_ptr = llir::Ptr_t::make(tensor.index_t);
         llir::lType value_t_ptr = llir::Ptr_t::make(llir::Generic_t::make("value_t"));
         llir::lExpr index_t_size = llir::lVar::make(sizet_type, "sizeof(index_t)");
@@ -460,12 +479,10 @@ namespace backend {
                             }
                             llir::lExpr offsets_bytes = index_t_size * (prev_level_len + 1);
                             stmts.emplace_back(
-                                this->generate_single_memory_allocation_statement(
+                                allocate(
                                     tensor.get_offsets_field(tensor_level),
                                     index_t_ptr,
-                                    offsets_bytes,
-                                    false
-                                )
+                                    offsets_bytes)
                             );
                             stmts.emplace_back(
                                 this->generate_zero_range_statement(
@@ -475,33 +492,27 @@ namespace backend {
                             );
                         }
                         stmts.emplace_back(
-                            this->generate_single_memory_allocation_statement(
+                            allocate(
                                 tensor.get_indices_field(tensor_level),
                                 index_t_ptr,
-                                index_t_size * (is_dummy_allocation ? llir::lConst::make(1) : tensor.get_length_field(tensor_level)),
-                                false
-                            )
+                                index_t_size * (is_dummy_allocation ? llir::lConst::make(1) : tensor.get_length_field(tensor_level)))
                         );
                     } else if (tensor.is_singleton(loop)) {
                         size_multiplier = tensor.get_length_field(tensor_level);
                         stmts.emplace_back(
-                            this->generate_single_memory_allocation_statement(
+                            allocate(
                                 tensor.get_indices_field(tensor_level),
                                 index_t_ptr,
-                                index_t_size * (is_dummy_allocation ? llir::lConst::make(1) : tensor.get_length_field(tensor_level)),
-                                false
-                            )
+                                index_t_size * (is_dummy_allocation ? llir::lConst::make(1) : tensor.get_length_field(tensor_level)))
                         );
                     } else if (tensor.is_merged_level(tensor_level)) {
                         TensorIndex index = tensor.tensor_level_index(tensor_level);
                         for(auto &idx : index.indices) {
                             stmts.emplace_back(
-                                this->generate_single_memory_allocation_statement(
+                                allocate(
                                     tensor.get_indices_field(TensorIndex(idx)),
                                     index_t_ptr,
-                                    index_t_size * (is_dummy_allocation ? llir::lConst::make(1) : tensor.get_length_field(TensorIndex(idx))),
-                                    false
-                                )
+                                    index_t_size * (is_dummy_allocation ? llir::lConst::make(1) : tensor.get_length_field(TensorIndex(idx))))
                             );
                             size_multiplier = tensor.get_length_field(TensorIndex(idx));
                         }
@@ -524,12 +535,10 @@ namespace backend {
                               llir::lConst::make(1), size_multiplier)
                         : size_multiplier);
                     stmts.emplace_back(
-                        this->generate_single_memory_allocation_statement(
+                        allocate(
                             tensor.get_values_field(),
                             value_t_ptr,
-                            values_bytes,
-                            false
-                        )
+                            values_bytes)
                     );
                     if (is_dummy_allocation) {
                         stmts.emplace_back(
