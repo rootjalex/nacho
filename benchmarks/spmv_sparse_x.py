@@ -28,7 +28,8 @@ CSC(A) and x (see _reference). Sparse results must hold exactly the rows of y th
 some selected column stores, sorted and unique, including rows whose contributions
 cancel to zero.
 
-    python benchmarks/spmv_sparse_x.py --start 0 --end 1300
+    python benchmarks/spmv_sparse_x.py                         # every usable matrix
+    python benchmarks/spmv_sparse_x.py --start 0 --end 1300    # the first 1,300
 """
 
 import pandas as pd
@@ -38,10 +39,10 @@ import nacho
 
 import config
 from common.compare import summarize
-from common.parser import matrix_list, parse_matrix
+from common.parser import load_csc, matrix_list
 from common.plotter import plot_scatter
 from common.timing import flush_gpu_state, gpu_time, launch_args, parse_sweep_args
-from common.csr import to_baseline_csr
+from common.csr import as_nacho_csr, to_baseline_csr
 
 # Products whose intermediate does not fit on the device. They are listed rather than
 # detected because a product that runs out cannot release what it already allocated, so
@@ -58,6 +59,10 @@ X_DENSITY = 0.01
 # the rounding error stays proportional to the terms.
 RTOL = 1e-5
 ATOL = 1e-6
+
+# Nonzeros of A the reference visits per step, so its temporaries stay a fixed size
+# rather than several times the matrix.
+REFERENCE_CHUNK = 1 << 25
 
 IMPLEMENTATIONS = ("nacho", "cusparse")
 OUTPUTS = ("dense_y", "sparse_y")
@@ -100,23 +105,29 @@ def _reference(A_csr_t, x_indices, x_values):
     a[i,j] * x[j] to y[i]."""
     k, m = A_csr_t.shape
     crow = A_csr_t.crow_indices()
-    column_of_entry = torch.repeat_interleave(
-        torch.arange(k, device="cuda"), crow[1:] - crow[:-1]
-    )
+    rows_of_entry = A_csr_t.col_indices()
+    values = A_csr_t.values()
     in_x = torch.zeros(k, dtype=torch.bool, device="cuda")
     in_x[x_indices.long()] = True
     x_dense = torch.zeros(k, dtype=torch.float64, device="cuda")
     x_dense[x_indices.long()] = x_values.double()
 
-    selected = in_x[column_of_entry]
-    rows = A_csr_t.col_indices()[selected].long()
-    terms = A_csr_t.values()[selected].double() * x_dense[column_of_entry[selected]]
-
-    y = torch.zeros(m, dtype=torch.float64, device="cuda").index_add_(0, rows, terms)
-    bound = torch.zeros(m, dtype=torch.float64, device="cuda").index_add_(
-        0, rows, terms.abs()
-    )
-    return y, bound, torch.unique(rows), int(selected.sum())
+    y = torch.zeros(m, dtype=torch.float64, device="cuda")
+    bound = torch.zeros(m, dtype=torch.float64, device="cuda")
+    stored = torch.zeros(m, dtype=torch.bool, device="cuda")
+    contributions = 0
+    for begin in range(0, values.numel(), REFERENCE_CHUNK):
+        stop = min(begin + REFERENCE_CHUNK, values.numel())
+        position = torch.arange(begin, stop, dtype=crow.dtype, device="cuda")
+        column = torch.searchsorted(crow, position, right=True) - 1
+        selected = in_x[column]
+        rows = rows_of_entry[begin:stop][selected].long()
+        terms = values[begin:stop][selected].double() * x_dense[column[selected]]
+        y.index_add_(0, rows, terms)
+        bound.index_add_(0, rows, terms.abs())
+        stored[rows] = True
+        contributions += int(selected.sum())
+    return y, bound, stored.nonzero().squeeze(1), contributions
 
 
 def _check_dense(label, y, reference):
@@ -149,26 +160,23 @@ def _check_sparse(label, indices, values, reference):
     return correct
 
 
-def _measure_pair(A_coo, x_indices, x_values, launch):
+def _measure_pair(A_csr_t, x_indices, x_values, launch):
     """Time every implementation, with dense and sparse y, on one product and check
     each against the reference. Returns (stats, {(implementation, output): ms},
     correct)."""
 
-    k = A_coo.shape[1]
+    k = A_csr_t.shape[0]
 
     # ------------------------------------------------------------------
     # Matrix/vector representations for Nacho and cuSPARSE
     # ------------------------------------------------------------------
 
-    # Change COO(A) to CSR(A^T) to represent CSC(A) for Nacho
-    # CSR(A^T) represents CSC(A) for Nacho
-    A_csr_t = A_coo.transpose(0, 1).coalesce().to_sparse_csr()
-
-    # Nacho: representation of CSC(A).
-    A_nacho = nacho.to_csr(A_csr_t, "cuda")
-
-    # cuSPARSE: baseline representation of CSC(A).
+    # cuSPARSE: baseline representation of CSC(A). A_csr_t already has int32 indices,
+    # so this rewraps its buffers rather than copying them.
     A_cusparse = to_baseline_csr(A_csr_t, "cuda")
+
+    # Nacho: the same CSC(A) buffers.
+    A_nacho = as_nacho_csr(A_cusparse)
 
     # Nacho: Convert sparse vector to nacho SparseVector_gpu
     x_nacho = nacho.to_sparse_vector(x_indices, x_values, k, "cuda")
@@ -219,6 +227,7 @@ def _measure_pair(A_coo, x_indices, x_values, launch):
         result, ms = _time_product(label, run)
         runtimes[key] = ms
         if result is None:
+            correct = False  # an implementation that did not complete has not passed
             continue
         result = as_output[key](result)
         if key[1] == "dense_y":
@@ -247,7 +256,6 @@ def _measure_pair(A_coo, x_indices, x_values, launch):
     print(f"  correct={correct}")
 
     del (
-        A_csr_t,
         A_nacho,
         A_cusparse,
         x_nacho,
@@ -257,12 +265,21 @@ def _measure_pair(A_coo, x_indices, x_values, launch):
     return stats, runtimes, correct
 
 
+def _run(name, launch):
+    """(stats, runtimes, correct) for one matrix."""
+    A_csr_t = load_csc(name)
+    x_indices, x_values = sparse_vector(A_csr_t.shape[0], device="cuda")
+    return _measure_pair(A_csr_t, x_indices, x_values, launch)
+
+
 def benchmark_spmv_sparse_x(start, end, save_and_plot=True):
     """Nacho vs cuSPARSE, with dense and sparse y, on a sweep of sparse
     matrices. Returns the indices of the products that failed."""
 
     launch = launch_args("cuda")
     df = matrix_list()
+    if end is None:
+        end = len(df)
 
     rows, failed = [], []
 
@@ -274,13 +291,27 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True):
 
         flush_gpu_state()
 
-        # We start with a COO representation of the matrix because it's the most
-        # general and can be converted to any other format. We then convert it
-        # to the appropriate formats for Nacho and cuSPARSE.
-        A_coo = parse_matrix(df.iloc[i]["name"], return_coo=True)
-        x_indices, x_values = sparse_vector(A_coo.shape[1], device="cuda")
+        # Parsing the largest files takes minutes; say which one this is.
+        name = df.iloc[i]["name"]
+        print(f"  {name}  nnz={int(df.iloc[i]['nnz']):,}")
 
-        stats, runtimes, correct = _measure_pair(A_coo, x_indices, x_values, launch)
+        # A matrix that does not fit is recorded as incomplete rather than ending the
+        # sweep. Everything it allocated went through torch and lives in _run's frame,
+        # so it is released once the exception is handled.
+        try:
+            stats, runtimes, correct = _run(name, launch)
+        except (torch.OutOfMemoryError, MemoryError) as error:
+            print(f"  did not fit: {str(error).splitlines()[0]}")
+            stats = {
+                "nnz_A": int(df.iloc[i]["nnz"]),
+                "nnz_x": None,
+                "contributions": None,
+                "nnz_y": None,
+            }
+            runtimes = {
+                (name_, output): None for name_ in IMPLEMENTATIONS for output in OUTPUTS
+            }
+            correct = False
         rows.append(
             {
                 "index": i,
@@ -296,7 +327,6 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True):
             print(f"  FAILED at {i}")
             failed.append(i)
 
-        del A_coo, x_indices, x_values
         # flush_gpu_state()
 
     results = pd.DataFrame(rows)
@@ -348,7 +378,8 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True):
 
 
 def main():
-    args = parse_sweep_args(__doc__.splitlines()[0], end_default=1300, gpu_only=True)
+    # end defaults to the whole matrix list: SpMSpV needs one matrix at a time.
+    args = parse_sweep_args(__doc__.splitlines()[0], end_default=None, gpu_only=True)
     benchmark_spmv_sparse_x(args.start, args.end, save_and_plot=not args.no_plot)
 
 
