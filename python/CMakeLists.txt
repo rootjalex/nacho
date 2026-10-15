@@ -79,6 +79,8 @@ set(NACHO_BASELINE_SRC
     "${NACHO_BASELINES_DIR}/spmv_dense_x/spmv_dense_x_baselines_nb.cpp"
     "${NACHO_BASELINES_DIR}/spmv_dense_x/spmv_dense_x_cusparse.cu"
     "${NACHO_BASELINES_DIR}/spmv_dense_x/spmv_dense_x_lbs.cu"
+    "${NACHO_BASELINES_DIR}/spmv_sparse_x/spmv_sparse_x_baselines_nb.cpp"
+    "${NACHO_BASELINES_DIR}/spmv_sparse_x/spmv_sparse_x_cusparse.cu"
 )
 
 # NOMINSIZE: nanobind otherwise appends -Os to every CXX source, which overrides the
