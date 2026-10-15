@@ -184,8 +184,9 @@ namespace backend {
         // Returns the statement allocating `tensor`'s fields for loops between
         // previous_sparse_intersection and current_sparse_intersection. is_dummy_allocation
         // is the empty-result path: coordinates and values shrink to one element, offsets
-        // keep their full extent and are zeroed throughout.
-        llir::lStmt generate_result_tensor_allocations(const TensorLowerer &tensor, LoopNum previous_sparse_intersection, LoopNum current_sparse_intersection, bool is_dummy_allocation = false);
+        // keep their full extent and are zeroed throughout. When `allocated` is given, the
+        // address of every buffer allocated is appended to it.
+        llir::lStmt generate_result_tensor_allocations(const TensorLowerer &tensor, LoopNum previous_sparse_intersection, LoopNum current_sparse_intersection, bool is_dummy_allocation = false, std::vector<llir::lExpr> *allocated = nullptr);
 
         // Returns the statement that frees the memory block(s) allocated for the sparse
         // intersection level ending at sparse_intersection (an empty Sequence if there was
@@ -198,13 +199,23 @@ namespace backend {
         // both the normal and the empty-result path.
         std::vector<llir::lExpr> long_lived_allocations;
 
+        // result_tensor (`<Z>_temp`) buffers that earlier sparse intersections stage when the
+        // expression reduces. Z_temp is never returned then: an append reduction frees them
+        // after its last compute kernel, and a scatter reduction's contraction frees them itself.
+        std::vector<llir::lExpr> staged_temp_allocations;
+
         // Generates a single "release `address`" statement (`free` on CPU, `cudaFreeAsync`
         // on GPU).
         virtual llir::lStmt generate_free_statement(llir::lExpr address) = 0;
 
+        // Frees every address in `addresses`, or an undefined statement if there are none.
+        llir::lStmt generate_free_statements(const std::vector<llir::lExpr> &addresses);
+
         // Frees everything in long_lived_allocations, or an undefined statement if the
         // kernel has none.
-        llir::lStmt generate_long_lived_free_statements();
+        llir::lStmt generate_long_lived_free_statements() {
+            return generate_free_statements(long_lived_allocations);
+        }
 
         void stitch_compute_kernel_call(llir::lStmt compute_kernel, LoopNum current_sparse_intersection);
         void stitch_partition_kernel_call(llir::lType partition_struct, llir::lStmt partition_kernel, LoopNum current_sparse_intersection);
