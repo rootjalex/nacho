@@ -99,6 +99,41 @@ def parse_matrix(matrix, return_coo=False, device="cuda"):
     return tensor.to_sparse_csr()
 
 
+def _compressed(major, minor, values, shape):
+    """Construct a sparse CSR tensor on the GPU from CPU COO arrays.
+
+    Sort entries and merge duplicates on the CPU, then transfer only the
+    final offsets, indices, and values to the GPU. This avoids temporary
+    GPU allocations during COO-to-CSR conversion.
+    """
+    n_major, n_minor = shape
+    key = major.long() * n_minor
+    key += minor.long()
+    key, perm = torch.sort(key)
+    values = values[perm]
+    del perm
+    if bool((key[1:] == key[:-1]).any()):
+        # Duplicate entries are summed, as coalesce() would.
+        key, inverse = torch.unique_consecutive(key, return_inverse=True)
+        values = torch.zeros(key.numel(), dtype=values.dtype).index_add_(0, inverse, values)
+    starts = torch.arange(n_major + 1, dtype=torch.long) * n_minor
+    crow = torch.searchsorted(key, starts).to(torch.int32)
+    col = (key % n_minor).to(torch.int32)
+    del key
+    return torch.sparse_csr_tensor(crow.cuda(), col.cuda(), values.cuda(), shape,
+                                   check_invariants=False)
+
+
+def load_csc(matrix):
+    """Load CSC(A) as CSR(A^T) on the GPU with int32 indices.
+
+    Construct the compressed representation on the CPU and transfer only
+    the final buffers to the GPU, avoiding large temporary GPU allocations.
+    """
+    coo = nacho.parse2D(str(matrix_path(matrix)))
+    return _compressed(coo.col, coo.row, coo.data, (coo.M, coo.N))
+
+
 def parse_vector(matrix):
     """Load a .mtx flattened column-major into a sorted (indices, values, length)."""
     coo = nacho.parse2D(str(matrix_path(matrix)))

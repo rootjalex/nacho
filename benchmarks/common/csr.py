@@ -1,8 +1,7 @@
-"""Moving CSR buffers between the tensor classes the benchmarks call into.
+"""Convert CSR tensors between PyTorch, baseline, and generated kernel types.
 
-Three classes carry the same three arrays: torch's sparse CSR, the hand-written kernels'
-`BaselineCSR_*`, and the generated `CSR_*`. Nothing is copied here — each conversion
-rewraps the buffers already on the device.
+Reuse GPU buffers when their dtypes match (int32 indices, float32 values);
+otherwise, cast them to the required dtypes.
 """
 
 import torch
