@@ -1,8 +1,10 @@
 """Timing helpers shared by the benchmark scripts.
 
-Every measurement first runs config.WARMUP_COUNT untimed iterations, then runs
-config.ITER_COUNT times and reports a trimmed mean, dropping config.TRIM samples from each
-tail so a stray slow run does not dominate.
+A GPU measurement runs config.GPU_WARMUP_COUNT untimed warmup call(s), then
+config.GPU_ITER_COUNT timed calls on the same, warm operands (no cache flushing in
+between), and reports the minimum. A host measurement runs config.WARMUP_COUNT untimed
+iterations, then config.ITER_COUNT timed ones, and reports a trimmed mean, dropping
+config.TRIM samples from each tail.
 """
 
 import argparse
@@ -28,13 +30,18 @@ def _trimmed_mean(times):
 
 
 def gpu_time(fn):
-    """Run fn() on the GPU; return (last result, trimmed mean ms) from CUDA events."""
-    for _ in range(config.WARMUP_COUNT):
+    """Run fn() on the GPU; return (last result, minimum ms) from CUDA events.
+
+    config.GPU_WARMUP_COUNT untimed calls first, then config.GPU_ITER_COUNT timed calls on
+    the same operands, with nothing flushed between them, so every timed call runs warm.
+    The reported time is the fastest of them.
+    """
+    for _ in range(config.GPU_WARMUP_COUNT):
         fn()
     torch.cuda.synchronize()
     times = []
     result = None
-    for _ in range(config.ITER_COUNT):
+    for _ in range(config.GPU_ITER_COUNT):
         if result is not None:
             del result
         start = torch.cuda.Event(enable_timing=True)
@@ -44,7 +51,7 @@ def gpu_time(fn):
         end.record()
         torch.cuda.synchronize()
         times.append(start.elapsed_time(end))
-    return result, _trimmed_mean(times)
+    return result, min(times)
 
 
 def cpu_time(fn):

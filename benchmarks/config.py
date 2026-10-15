@@ -47,10 +47,15 @@ FROSTT_TENSORS = [
 # Where .npz result files and plots are written.
 RESULTS_DIR = _path("RESULTS_DIR", REPO_ROOT / "benchmark_results")
 
-# Untimed iterations run before each measurement.
+# Untimed iterations run before each host measurement.
 WARMUP_COUNT = _int("WARMUP_COUNT", 5)
 
-# Timed iterations per measurement, and how many of the slowest/fastest to trim.
+# GPU measurements: untimed warmup calls, then timed calls on the same, warm operands,
+# of which the fastest is reported.
+GPU_WARMUP_COUNT = _int("GPU_WARMUP_COUNT", 1)
+GPU_ITER_COUNT = _int("GPU_ITER_COUNT", 5)
+
+# Host measurements: timed iterations, and how many of the slowest/fastest to trim.
 ITER_COUNT = _int("ITER_COUNT", 14)
 TRIM = _int("TRIM", 2)
 
