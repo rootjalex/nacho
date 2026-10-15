@@ -14,7 +14,7 @@ import torch
 
 from . import nacho_ext as _ext
 
-__all__ = ["to_csr", "to_dcsr", "to_coo", "to_coo3", "to_csf3", "to_dense_vector"]
+__all__ = ["to_csr", "to_dcsr", "to_coo", "to_coo3", "to_csf3", "to_dense_vector", "to_sparse_vector"]
 
 def _shape(rows, cols):
     return torch.tensor([rows, cols], dtype=torch.int32)
@@ -126,4 +126,16 @@ def to_dense_vector(vector, device="cuda"):
     return _ext.DenseVector_gpu(
         vector,
         torch.tensor([vector.shape[0]], dtype=torch.int32),
+    )
+
+
+def to_sparse_vector(indices, values, size, device="cuda"):
+    """Sorted, unique indices and their values -> _ext.SparseVector_gpu."""
+    if device != "cuda":
+        raise ValueError("SparseVector is currently only generated for GPU")
+
+    return _ext.SparseVector_gpu(
+        indices.to(dtype=torch.int32, device=device),
+        values.to(dtype=torch.float32, device=device),
+        torch.tensor([size], dtype=torch.int32),
     )

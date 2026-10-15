@@ -75,6 +75,14 @@ void test() {
         {"j", LevelFormat::Dense}
     }).named("DenseVector");
 
+    Format s_i = Format::ordered({
+        {"i", LevelFormat::Compressed_unique}
+    }).named("SparseVector");
+
+    Format s_j = Format::ordered({
+        {"j", LevelFormat::Compressed_unique}
+    }).named("SparseVector");
+
     // A full reduction contracts every dimension away, leaving a single value.
     Format scalar = Format::ordered({}).named("Scalar");
 
@@ -90,6 +98,7 @@ void test() {
     TensorType s_f32 = TensorType(s, dType::Float32);
     TensorType d_f32 = TensorType(d, dType::Float32);
     TensorType d_j_f32 = TensorType(d_j, dType::Float32);
+    TensorType s_j_f32 = TensorType(s_j, dType::Float32);
 
 
     Expr a_csr_ij = Tensor::make(csr_f32, "a");
@@ -111,6 +120,7 @@ void test() {
     Expr b_coo_ijk = Tensor::make(coo3d_f32, "b");
     Expr c_csr_ik = Tensor::make(csr3_f32, "c");
     Expr x_dense_j = Tensor::make(d_j_f32, "x");
+    Expr x_sparse_j = Tensor::make(s_j_f32, "x");
 
 
     // Element-wise kernels.
@@ -153,6 +163,22 @@ void test() {
     Kernel("spmv_dense_x")
         .expr(Sum::make("j", a_csc_ji * x_dense_j))
         .result_format(d)
+        .targets({Target::GPU})
+        .emit();
+
+    // Same as spmv, but x is sparse in j, so only the columns of A that x selects are
+    // visited. y is still stored dense.
+    Kernel("spmv_sparse_x_dense_y")
+        .expr(Sum::make("j", a_csc_ji * x_sparse_j))
+        .result_format(d)
+        .targets({Target::GPU})
+        .emit();
+
+    // The same product with y sparse in i. Contributions to y(i) from different columns
+    // are accumulated by the scatter reduction (expand-sort-contract).
+    Kernel("spmv_sparse_x_sparse_y")
+        .expr(Sum::make("j", a_csc_ji * x_sparse_j))
+        .result_format(s_i)
         .targets({Target::GPU})
         .emit();
 

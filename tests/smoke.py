@@ -242,6 +242,86 @@ def case_spmv_dense_x(device):
     return buffer(result.values), a @ x
 
 
+def _spmv_sparse_x(name, device):
+    """case_spmv with x sparse: only the columns of A that x selects are visited."""
+    a = random_csr(ROWS, COLS)
+    x = sp.random(COLS, 1, density=0.2, format="csc", dtype=np.float32,
+                  random_state=RNG.integers(2**31))
+    x.sort_indices()
+    result = kernel(name, device)(
+        nacho.to_csr(as_torch_csr(a.T.tocsr()), device),
+        nacho.to_sparse_vector(torch.from_numpy(x.indices.astype(np.int32)),
+                               torch.from_numpy(x.data), COLS, device))
+    return result, a @ x
+
+
+def case_spmv_sparse_x_dense_y(device):
+    result, expected = _spmv_sparse_x("spmv_sparse_x_dense_y", device)
+    return buffer(result.values), expected.toarray().ravel()
+
+
+def case_spmv_sparse_x_sparse_y(device):
+    """y is sparse too. Its class is shared with x's, so the indices it holds are i's but
+    the field is named after j."""
+    result, expected = _spmv_sparse_x("spmv_sparse_x_sparse_y", device)
+    expected = expected.tocoo()
+    return ({(int(i),): float(v) for i, v in zip(buffer(result.dim_j_indices),
+                                                 buffer(result.values))},
+            {(int(i),): float(v) for i, v in zip(expected.row, expected.data)})
+
+
+# Sparse-x inputs that reach paths random ones do not: empty-result early exit,
+# contraction with no products, and rows whose contributions cancel. Each returns
+# (A as scipy CSR, x's indices, x's values).
+def _empty_x():
+    return random_csr(ROWS, COLS), np.zeros(0, np.int32), np.zeros(0, np.float32)
+
+
+def _empty_columns():
+    """x selects only columns of A that store nothing, so nothing is contributed."""
+    a = random_csr(ROWS, COLS).tolil()
+    a[:, 10:20] = 0
+    a = a.tocsr()
+    a.eliminate_zeros()
+    return a, np.arange(10, 20), RNG.random(10).astype(np.float32)
+
+
+def _cancellation():
+    """Columns come in identical pairs and x gives each pair +v and -v, so every row
+    a selected column stores is zero valued, but still stored in a sparse y."""
+    base = random_csr(ROWS, COLS // 2)
+    v = RNG.random(COLS // 2).astype(np.float32)
+    return (sp.hstack([base, base]).tocsr(), np.arange(2 * (COLS // 2)),
+            np.concatenate([v, -v]))
+
+
+SPARSE_X_EDGE_INPUTS = {"empty x": _empty_x, "empty columns": _empty_columns,
+                        "cancellation": _cancellation}
+
+
+def _spmv_sparse_x_edge_case(name, build):
+    """A case running kernel `name` on one SPARSE_X_EDGE_INPUTS input. The expected
+    sparse y holds every row a selected column stores, as nacho does, even where the
+    contributions cancel (scipy's own product would drop those)."""
+    def run(device):
+        a, x_indices, x_values = build()
+        k = a.shape[1]
+        result = kernel(name, device)(
+            nacho.to_csr(as_torch_csr(a.T.tocsr()), device),
+            nacho.to_sparse_vector(torch.from_numpy(x_indices.astype(np.int32)),
+                                   torch.from_numpy(x_values.astype(np.float32)), k, device))
+        x = np.zeros(k)
+        x[x_indices] = x_values
+        y = a.astype(np.float64) @ x
+        if name.endswith("dense_y"):
+            return buffer(result.values), y
+        rows = np.unique(a[:, x_indices].tocoo().row)
+        return ({(int(i),): float(v) for i, v in zip(buffer(result.dim_j_indices),
+                                                     buffer(result.values))},
+                {(int(i),): float(y[i]) for i in rows})
+    return run
+
+
 def _expected_inner_product(a_coordinates, a_values, b_coordinates, b_values):
     """Sum over the coordinates the two tensors share."""
     a_entries = {tuple(int(x) for x in c): float(v)
@@ -302,8 +382,15 @@ CASES = [
     ("inner_prod", case_inner_prod),
     ("inner_prod_coo", case_inner_prod_coo),
     ("spmv_dense_x", case_spmv_dense_x),
+    ("spmv_sparse_x_dense_y", case_spmv_sparse_x_dense_y),
+    ("spmv_sparse_x_sparse_y", case_spmv_sparse_x_sparse_y),
     ("spgemm", case_spgemm),
     ("sssmm", case_sssmm),
+] + [
+    # "<kernel> (<input>)": the kernel is the part before the space.
+    (f"{name} ({label})", _spmv_sparse_x_edge_case(name, build))
+    for name in ("spmv_sparse_x_dense_y", "spmv_sparse_x_sparse_y")
+    for label, build in SPARSE_X_EDGE_INPUTS.items()
 ]
 
 DEVICES = ["cpu", "cuda"]
@@ -322,8 +409,10 @@ def main():
     failures = 0
     for device in DEVICES:
         for name, run in CASES:
-            label = entry_point(name, device)
-            if not hasattr(nacho, label):
+            kernel_name, _, variant = name.partition(" ")
+            entry = entry_point(kernel_name, device)
+            label = f"{entry} {variant}" if variant else entry
+            if not hasattr(nacho, entry):
                 print(f"  SKIP  {label} (not in this build)")
                 continue
             try:
