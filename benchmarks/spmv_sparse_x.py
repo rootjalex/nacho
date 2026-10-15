@@ -81,9 +81,10 @@ def failure_reason(label, result, reference, tolerance):
 
 
 def sparse_vector(length, density=X_DENSITY, device="cuda"):
-    """Create a sparse float32 vector as (sorted unique indices, values).
-    At least one entry is nonzero."""
+    """Create a sparse float32 vector as (sorted unique indices, values), drawn from
+    config.SEED so every run uses the same x. At least one entry is nonzero."""
 
+    torch.manual_seed(config.SEED)
     nnz = max(1, round(density * length))
     indices = torch.randperm(length, device=device)[:nnz].sort().values
     values = torch.randn(nnz, dtype=torch.float32, device=device)

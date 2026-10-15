@@ -30,6 +30,7 @@ import torch
 
 import nacho
 
+import config
 from common.compare import summarize
 from common.parser import load_csc, matrix_list
 from common.plotter import plot_scatter
@@ -92,8 +93,8 @@ def dense_correct(label, result, reference):
 
 
 def dense_vector(length, device="cuda"):
-    """Create a dense float32 vector."""
-
+    """Create a dense float32 vector, drawn from config.SEED so every run uses the same x."""
+    torch.manual_seed(config.SEED)
     return torch.randn(length, dtype=torch.float32, device=device)
 
 

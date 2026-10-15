@@ -59,6 +59,11 @@ GPU_ITER_COUNT = _int("GPU_ITER_COUNT", 5)
 ITER_COUNT = _int("ITER_COUNT", 14)
 TRIM = _int("TRIM", 2)
 
+# Seed for the randomly generated benchmark inputs (the x vectors). The RNG is reseeded
+# with it before each vector is drawn, so every run times the same products, whatever
+# range of matrices it covers.
+SEED = _int("SEED", 42)
+
 # Default CUDA launch geometry for the generated GPU kernels.
 NUM_BLOCKS = _int("NUM_BLOCKS", 256)
 THREADS_PER_BLOCK = _int("THREADS_PER_BLOCK", 256)
