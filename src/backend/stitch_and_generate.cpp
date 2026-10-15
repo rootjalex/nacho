@@ -59,15 +59,17 @@ namespace backend {
         LoopNum previous_sparse_intersection,
         bool stitch_with_scatter_reduction
     ) {
-            llir::lStmt result_tensor_allocations = this->generate_result_tensor_allocations(result_tensor, previous_sparse_intersection, LoopNum(forall_list.size() - 1));
-            if (result_tensor_allocations.defined()) {
-                main_func.body.emplace_back(result_tensor_allocations);
-            }
-
             // An append reduction accumulates into the reduced result from inside the
-            // compute kernel, so its values have to exist and be zero before the call.
-            if (has_reduction() && !stitch_with_scatter_reduction) {
+            // compute kernel, so its values have to exist and be zero before the call. The
+            // final compute kernel never writes the temporary then, so it gets no storage.
+            const bool append_reduction = has_reduction() && !stitch_with_scatter_reduction;
+            if (append_reduction) {
                 main_func.body.emplace_back(generate_append_reduction_allocation());
+            } else {
+                llir::lStmt result_tensor_allocations = this->generate_result_tensor_allocations(result_tensor, previous_sparse_intersection, LoopNum(forall_list.size() - 1));
+                if (result_tensor_allocations.defined()) {
+                    main_func.body.emplace_back(result_tensor_allocations);
+                }
             }
 
             this->stitch_compute_kernel_call(
