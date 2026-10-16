@@ -2,6 +2,7 @@
 
 #include "IRFwdDecl.h"
 #include "CIN.h"
+#include "Kernel.h"
 #include "llir/LLIR.h"
 #include "Printer.h"
 #include "Type.h"
@@ -22,6 +23,8 @@ namespace backend {
         // The loops the reduction sums over, ascending. Empty when the expression does not
         // reduce. Computed once by CINLowerer.
         std::vector<LoopNum> &reduction_loops;
+        // How stitch_scatter_reduction sorts the intermediate. Set by CINLowerer.
+        ScatterSort scatter_sort = ScatterSort::Segmented;
 
         struct FuncDecl {
             std::vector<std::string> generics;

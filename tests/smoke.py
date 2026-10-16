@@ -271,6 +271,44 @@ def case_spmv_sparse_x_sparse_y(device):
             {(int(i),): float(v) for i, v in zip(expected.row, expected.data)})
 
 
+def case_spmv_sparse_x_sparse_y_radix(device):
+    """The same ESC with a device-wide radix sort instead of the segmented sort."""
+    result, expected = _spmv_sparse_x("spmv_sparse_x_sparse_y_radix", device)
+    expected = expected.tocoo()
+    return ({(int(i),): float(v) for i, v in zip(buffer(result.dim_j_indices),
+                                                 buffer(result.values))},
+            {(int(i),): float(v) for i, v in zip(expected.row, expected.data)})
+
+
+def case_spmv_sparse_x_sparse_y_radix_vs_segmented(device):
+    """Device-wide radix sort and segmented sort ESC on the same large input (see
+    _many_contributions). Each is first checked against an independent float64
+    reference, so a bug both share cannot pass: sorted, unique indices, exactly the rows
+    some selected column stores, and values within tolerance. Then they must match each
+    other, up to rounding (the two sorts may order the values of equal keys
+    differently)."""
+    a, x_indices, x_values = _many_contributions()
+    x = np.zeros(a.shape[1])
+    x[x_indices] = x_values
+    y = a.astype(np.float64) @ x
+    reference = {(int(i),): float(y[i]) for i in np.unique(a[:, x_indices].tocoo().row)}
+    outputs = []
+    for name in ("spmv_sparse_x_sparse_y_radix", "spmv_sparse_x_sparse_y"):
+        result = kernel(name, device)(
+            nacho.to_csr(as_torch_csr(a.T.tocsr()), device),
+            nacho.to_sparse_vector(torch.from_numpy(x_indices.astype(np.int32)),
+                                   torch.from_numpy(x_values.astype(np.float32)),
+                                   a.shape[1], device))
+        indices = buffer(result.dim_j_indices)
+        if np.any(np.diff(indices) <= 0):
+            raise AssertionError(f"{name}: output indices are not sorted and unique")
+        output = {(int(i),): float(v) for i, v in zip(indices, buffer(result.values))}
+        if not matches(output, reference):
+            raise AssertionError(f"{name}: result differs from the float64 reference")
+        outputs.append(output)
+    return outputs[0], outputs[1]
+
+
 # Sparse-x inputs that reach paths random ones do not: empty-result early exit,
 # contraction with no products, and rows whose contributions cancel. Each returns
 # (A as scipy CSR, x's indices, x's values).
@@ -296,8 +334,22 @@ def _cancellation():
             np.concatenate([v, -v]))
 
 
+def _many_contributions():
+    """About 5e6 contributions, far more than one thread block sorts, which is where a
+    device-wide radix sort and a segmented sort of the single segment part ways."""
+    n, nnz = 200000, 10_000_000
+    # From coordinates: sp.random would sample positions out of all n * n.
+    a = sp.csr_matrix((RNG.random(nnz).astype(np.float32),
+                       (RNG.integers(0, n, nnz), RNG.integers(0, n, nnz))), shape=(n, n))
+    a.sum_duplicates()
+    a.sort_indices()
+    x_indices = np.sort(RNG.choice(200000, 100000, replace=False))
+    return a, x_indices, RNG.random(100000).astype(np.float32)
+
+
 SPARSE_X_EDGE_INPUTS = {"empty x": _empty_x, "empty columns": _empty_columns,
-                        "cancellation": _cancellation}
+                        "cancellation": _cancellation,
+                        "many contributions": _many_contributions}
 
 
 def _spmv_sparse_x_edge_case(name, build):
@@ -385,12 +437,16 @@ CASES = [
     ("spmv_dense_x", case_spmv_dense_x),
     ("spmv_sparse_x_dense_y", case_spmv_sparse_x_dense_y),
     ("spmv_sparse_x_sparse_y", case_spmv_sparse_x_sparse_y),
+    ("spmv_sparse_x_sparse_y_radix", case_spmv_sparse_x_sparse_y_radix),
+    ("spmv_sparse_x_sparse_y_radix (matches segmented)",
+     case_spmv_sparse_x_sparse_y_radix_vs_segmented),
     ("spgemm", case_spgemm),
     ("sssmm", case_sssmm),
 ] + [
     # "<kernel> (<input>)": the kernel is the part before the space.
     (f"{name} ({label})", _spmv_sparse_x_edge_case(name, build))
-    for name in ("spmv_sparse_x_dense_y", "spmv_sparse_x_sparse_y")
+    for name in ("spmv_sparse_x_dense_y", "spmv_sparse_x_sparse_y",
+                 "spmv_sparse_x_sparse_y_radix")
     for label, build in SPARSE_X_EDGE_INPUTS.items()
 ]
 

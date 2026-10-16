@@ -99,6 +99,11 @@ Kernel &Kernel::recursive_partitioning(bool enabled) {
     return *this;
 }
 
+Kernel &Kernel::scatter_sort(ScatterSort sort) {
+    scatter_sort_ = sort;
+    return *this;
+}
+
 std::string Kernel::python_name_for(Target target) const {
     for (const auto &[override_target, override_name] : python_names_) {
         if (override_target == target) {
@@ -118,6 +123,7 @@ void Kernel::emit() {
         const bool is_cpu = target == Target::CPU;
         backend::CINLowerer lowerer(compile_to_cin(expr_, result_name_, result_format_), name_, is_cpu, operand_ordering_);
         lowerer.recursive_partitioning = recursive_partitioning_;
+        lowerer.scatter_sort = scatter_sort_;
         lowerer.lower_cin();
 
         if (bindings_) {

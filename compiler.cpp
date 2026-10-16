@@ -182,6 +182,16 @@ void test() {
         .targets({Target::GPU})
         .emit();
 
+    // spmv_sparse_x_sparse_y with the contributions sorted by a device-wide radix sort
+    // instead of the segmented sort, which radix sorts the single segment with one thread
+    // block.
+    Kernel("spmv_sparse_x_sparse_y_radix")
+        .expr(Sum::make("j", a_csc_ji * x_sparse_j))
+        .result_format(s_i)
+        .targets({Target::GPU})
+        .scatter_sort(ScatterSort::DeviceRadix)
+        .emit();
+
     Kernel("spgemm")
         .expr(Sum::make("j", a_csr_ij * b_csr_jk))
         .targets({Target::GPU})

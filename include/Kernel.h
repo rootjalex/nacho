@@ -13,6 +13,20 @@ enum class Target {
     GPU,
 };
 
+// How the scatter reduction (expand-sort-contract) sorts the expanded contributions by
+// output coordinate before contracting them. See Kernel::scatter_sort.
+enum class ScatterSort {
+    // Segmented sort: cub::DeviceSegmentedSort, one segment per coordinate of the dense
+    // level outside the reduced one. CUB radix sorts each large segment with a single
+    // thread block, over all key bits (and small segments with warp merge sorts).
+    Segmented,
+    // Device-wide radix sort: cub::DeviceRadixSort over the whole intermediate, spread
+    // across the GPU and over only the key bits the output size needs. Only valid when
+    // there is a single segment, i.e. no level outside the reduced one (e.g. a sparse
+    // vector output).
+    DeviceRadix,
+};
+
 // "cpu" / "gpu" — the infix used in generated file names, entry points and Python names.
 const char *target_tag(Target target);
 
@@ -60,6 +74,14 @@ public:
     // off gives a comparison point for what the recursive scheme buys.
     Kernel &recursive_partitioning(bool enabled);
 
+    // The sort a scatter reduction uses. Defaults to ScatterSort::Segmented (segmented
+    // sort); the generated code for that default is unchanged. ScatterSort::DeviceRadix
+    // (device-wide radix sort) sorts with the whole GPU instead of one thread block per
+    // segment, and is rejected at generation
+    // time for a reduction with more than one segment. Has no effect on kernels without
+    // a scatter reduction.
+    Kernel &scatter_sort(ScatterSort sort);
+
     // Generates the kernel for each target. A no-op if this kernel was excluded by
     // set_selected_kernels().
     void emit();
@@ -76,6 +98,7 @@ private:
     std::vector<std::pair<Target, std::string>> python_names_;
     bool bindings_ = true;
     bool recursive_partitioning_ = true;
+    ScatterSort scatter_sort_ = ScatterSort::Segmented;
 };
 
 // Restricts which kernels emit(). An empty list means "all", which is the default.

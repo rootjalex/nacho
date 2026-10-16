@@ -121,6 +121,7 @@ namespace backend {
 
     void CINLowerer::lower_cin() {
 
+        stitch_and_generate->scatter_sort = scatter_sort;
         auto forall_list = get_forall_list();
 
         // Without recursive partitioning the list collapses to a single span covering the

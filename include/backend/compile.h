@@ -32,6 +32,10 @@ namespace backend {
         // re-partitioning at every sparse intersection level. Set before lower_cin().
         bool recursive_partitioning = true;
 
+        // The sort the scatter reduction uses, if the kernel has one. Set before
+        // lower_cin().
+        ScatterSort scatter_sort = ScatterSort::Segmented;
+
         // The tensor the entry point returns. A reduction fills result_tensor (`<Z>_temp`,
         // which still carries the reduced dimensions) and contracts it into
         // reduced_result_tensor (`<Z>`).

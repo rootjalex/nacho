@@ -14,10 +14,18 @@ namespace {
 // gives the output its offsets. Without one (e.g. SpMSpV, whose output is a single sparse level)
 // the whole intermediate is a single segment and the output has no offsets.
 //
+// With a device-wide radix sort (Kernel::scatter_sort(ScatterSort::DeviceRadix)) that single
+// segment is sorted by cub::DeviceRadixSort across the whole GPU, over only the key bits the
+// output size needs, instead of by the segmented sort (cub::DeviceSegmentedSort), which radix
+// sorts each large segment with one thread block over all key bits. Both sort the same
+// (key, value) pairs by key, but may order the values of equal keys differently: the
+// device-wide radix sort is stable and the segmented sort is not.
+//
 // TODO(atharvac): generalize to any scatter reduction. Supported so far: one summed
 // reduced loop, at most one dense level outside it and exactly one sparse level inside
 // it (spgemm/sssmm: dense-sparse-sparse -> dense-sparse; SpMSpV: sparse-sparse -> sparse).
-std::vector<std::string> scatter_reduction_lines(bool has_outer) {
+std::vector<std::string> scatter_reduction_lines(bool has_outer, ScatterSort sort) {
+    const bool radix = sort == ScatterSort::DeviceRadix;
     std::vector<std::string> lines;
     auto add = [&lines](std::initializer_list<const char *> chunk) {
         lines.insert(lines.end(), chunk.begin(), chunk.end());
@@ -64,9 +72,27 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
         "    size_t sort_bytes = 0;",
         "    cub::DoubleBuffer<index_t> probe_keys(nullptr, nullptr);",
         "    cub::DoubleBuffer<value_t> probe_values(nullptr, nullptr);",
-        "    cub::DeviceSegmentedSort::SortPairs(nullptr, sort_bytes, probe_keys, probe_values,",
-        "                                        contract_products, contract_rows,",
-        "                                        (index_t*)nullptr, (index_t*)nullptr, stream);",
+    });
+    if (radix) {
+        add({
+            "    // The keys are output coordinates in [0, $OUT_SIZE$): non-negative, so they sort as",
+            "    // unsigned, and only their low contract_key_bits bits can differ.",
+            "    int contract_key_bits = 1;",
+            "    while (contract_key_bits < 32 && ((index_t)$OUT_SIZE$ - 1) >> contract_key_bits) {",
+            "      contract_key_bits++;",
+            "    }",
+            "    cub::DoubleBuffer<unsigned int> probe_unsigned_keys(nullptr, nullptr);",
+            "    cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, probe_unsigned_keys, probe_values,",
+            "                                    contract_products, 0, contract_key_bits, stream);",
+        });
+    } else {
+        add({
+            "    cub::DeviceSegmentedSort::SortPairs(nullptr, sort_bytes, probe_keys, probe_values,",
+            "                                        contract_products, contract_rows,",
+            "                                        (index_t*)nullptr, (index_t*)nullptr, stream);",
+        });
+    }
+    add({
         "",
         "    size_t scan_bytes = 0;",
         "    cub::DeviceScan::InclusiveSum(nullptr, scan_bytes, (int32_t*)nullptr, (int32_t*)nullptr, contract_products, stream);",
@@ -117,13 +143,27 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
     }
     add({
         "",
-        "    // Segmented Sort",
+        radix ? "    // Device-wide radix sort of the single segment" : "    // Segmented Sort",
         "    cub::DoubleBuffer<index_t> d_keys($INNER_INDICES$, contract_keys_alt);",
         "    cub::DoubleBuffer<value_t> d_vals($TEMP_VALUES$, contract_values_alt);",
-        "    cub::DeviceSegmentedSort::SortPairs(contract_scratch, scratch_bytes,",
-        "                                        d_keys, d_vals,",
-        "                                        contract_products, contract_rows,",
-        "                                        contract_segments, contract_segments + 1, stream);",
+    });
+    if (radix) {
+        add({
+            "    cub::DoubleBuffer<unsigned int> d_unsigned_keys((unsigned int*)d_keys.d_buffers[0],",
+            "                                                    (unsigned int*)d_keys.d_buffers[1]);",
+            "    cub::DeviceRadixSort::SortPairs(contract_scratch, scratch_bytes, d_unsigned_keys, d_vals,",
+            "                                    contract_products, 0, contract_key_bits, stream);",
+            "    d_keys.selector = d_unsigned_keys.selector;  // Current() now names the sorted keys",
+        });
+    } else {
+        add({
+            "    cub::DeviceSegmentedSort::SortPairs(contract_scratch, scratch_bytes,",
+            "                                        d_keys, d_vals,",
+            "                                        contract_products, contract_rows,",
+            "                                        contract_segments, contract_segments + 1, stream);",
+        });
+    }
+    add({
         "",
         "    // Mark heads",
         "    int grid_products = (contract_products + threads_per_block - 1) / threads_per_block;",
@@ -299,7 +339,18 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
             substitutions["$OUT_OFFSETS$"] = field(out, out.get_offsets_field_name(inner));
         }
 
-        for (std::string emitted : scatter_reduction_lines(has_outer)) {
+        // TODO(dshaaban): Extend device-wide radix sort to multiple segments by
+        // sorting (segment ID, key) pairs, preserving segment boundaries.
+        // Currently supported only for single-segment SpMSpV.
+        const bool radix = scatter_sort == ScatterSort::DeviceRadix;
+        internal_assert(!radix || !has_outer)
+            << "Kernel '" << name << "': ScatterSort::DeviceRadix needs a single segment, but "
+            << "the scatter reduction has one per coordinate of an outer level";
+        if (radix) {
+            substitutions["$OUT_SIZE$"] = field(out, out.get_size_field_name(inner));
+        }
+
+        for (std::string emitted : scatter_reduction_lines(has_outer, scatter_sort)) {
             for (const auto &[placeholder, replacement] : substitutions) {
                 for (size_t at = emitted.find(placeholder); at != std::string::npos;
                      at = emitted.find(placeholder, at + replacement.size())) {
