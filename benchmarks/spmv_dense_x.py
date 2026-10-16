@@ -224,7 +224,6 @@ def _measure_pair(A_csr_t, x_torch, launch):
         result_lbs,
         result_nacho,
     )
-    # flush_gpu_state()
     return (nacho_ms, cusparse_ms, lbs_ms, correct)
 
 

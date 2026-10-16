@@ -215,8 +215,8 @@ def _measure_pair(A_csr_t, x_indices, x_values, launch):
     each against the reference. launch has each Nacho product's (num_blocks,
     threads_per_block).
 
-    Returns (stats, {(implementation, output): ms}, correct, rows): rows has one entry
-    per product timed, with its launch configuration, latency and correctness."""
+    Returns (stats, {(implementation, output): ms}, correct, rows): rows maps each
+    product, (implementation, output), to its latency and correctness."""
 
     k = A_csr_t.shape[0]
 
@@ -314,30 +314,8 @@ def _measure_pair(A_csr_t, x_indices, x_values, launch):
         print(f"  {name:<14} {fmt(dense_ms)}     {fmt(sparse_ms)}      {delta}")
     print(f"  correct={correct}")
 
-    # One row per product: its launch configuration, latency and correctness.
-    timed = []
-    for output in OUTPUTS:
-        timed += [
-            ("nacho", output, "standard", launch[("nacho", output)],
-             runtimes[("nacho", output)], verdicts[("nacho", output)]),
-            ("cusparse", output, "library", (None, None),
-             runtimes[("cusparse", output)], verdicts[("cusparse", output)]),
-        ]
-    timed.append(("nacho_radix", "sparse_y", "standard", launch[("nacho_radix", "sparse_y")],
-                  runtimes[("nacho_radix", "sparse_y")], verdicts[("nacho_radix", "sparse_y")]))
-    rows = [
-        {
-            "implementation": implementation,
-            "output": output,
-            "launch_mode": mode,
-            "num_blocks": blocks,
-            "threads_per_block": threads,
-            "latency_ms": ms,
-            # A product that did not complete has not passed.
-            "correct": ok,
-        }
-        for implementation, output, mode, (blocks, threads), ms, ok in timed
-    ]
+    # A product that did not complete has not passed.
+    rows = {key: {"latency_ms": runtimes[key], "correct": verdicts[key]} for key in PRODUCTS}
 
     del (
         A_nacho,
@@ -345,7 +323,6 @@ def _measure_pair(A_csr_t, x_indices, x_values, launch):
         x_nacho,
         reference,
     )
-    # flush_gpu_state()
     return stats, runtimes, correct, rows
 
 
@@ -362,15 +339,15 @@ SPARSE_Y_STYLES = {
     "cuSPARSE": {"color": "#009E73", "marker": "o"},
     "Nacho (radix)": {"color": "#D55E00", "marker": "o"},
 }
-# Rows keyed (implementation, output, mode): standard ESC is the speedup baseline.
-SPARSE_Y_ESC = ("nacho", "sparse_y", "standard")
+# Rows keyed (implementation, output): ESC is the speedup baseline.
+SPARSE_Y_ESC = ("nacho", "sparse_y")
 SPARSE_Y_RUNTIME = {
     "Nacho": SPARSE_Y_ESC,
-    "cuSPARSE": ("cusparse", "sparse_y", "library"),
-    "Nacho (radix)": ("nacho_radix", "sparse_y", "standard"),
+    "cuSPARSE": ("cusparse", "sparse_y"),
+    "Nacho (radix)": ("nacho_radix", "sparse_y"),
 }
 SPARSE_Y_OVER_ESC = {
-    "Nacho (radix)": ("nacho_radix", "sparse_y", "standard"),
+    "Nacho (radix)": ("nacho_radix", "sparse_y"),
 }
 
 
@@ -383,7 +360,7 @@ def plot_sparse_y(start, end, indices, contributions, rows):
       device-wide radix sort's.
 
     rows has, per matrix (in the order of indices and contributions), {(implementation,
-    output, mode): {"latency_ms", "correct"}}. Matrices with no contribution count, or
+    output): {"latency_ms", "correct"}}. Matrices with no contribution count, or
     none to sort, have no place on the log axis; they are left out and counted."""
     keep = [k for k, c in enumerate(contributions) if c is not None and c > 0]
     print(f"sparse-y figures: {len(contributions) - len(keep)} of {len(contributions)} "
@@ -440,19 +417,8 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True):
         end = len(df)
 
     rows, failed = [], []
-    # Per matrix, {(implementation, output, mode): row}, for the device-wide radix comparison.
+    # Per matrix, {(implementation, output): row}, for the device-wide radix comparison.
     product_rows = []
-    def incomplete_rows():
-        """The rows of a matrix that did not fit: every product incomplete."""
-        modes = []
-        for output in OUTPUTS:
-            modes += [("nacho", output, "standard", launch[("nacho", output)]),
-                      ("cusparse", output, "library", (None, None))]
-        modes.append(("nacho_radix", "sparse_y", "standard", launch[("nacho_radix", "sparse_y")]))
-        return [{"implementation": implementation, "output": output, "launch_mode": mode,
-                 "num_blocks": blocks, "threads_per_block": threads,
-                 "latency_ms": None, "correct": False}
-                for implementation, output, mode, (blocks, threads) in modes]
 
     for i in range(start, end):
         print(f"\nIteration {i}")
@@ -481,7 +447,8 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True):
             }
             runtimes = {key: None for key in PRODUCTS}
             correct = False
-            matrix_rows = incomplete_rows()
+            # Every product incomplete.
+            matrix_rows = {key: {"latency_ms": None, "correct": False} for key in PRODUCTS}
         rows.append(
             {
                 "index": i,
@@ -496,10 +463,7 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True):
         if not correct:
             print(f"  FAILED at {i}")
             failed.append(i)
-        product_rows.append({(row["implementation"], row["output"], row["launch_mode"]): row
-                             for row in matrix_rows})
-
-        # flush_gpu_state()
+        product_rows.append(matrix_rows)
 
     results = pd.DataFrame(rows)
 
@@ -544,8 +508,8 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True):
         # number of contributions sorted. A matrix with no contributions sorts nothing
         # either way: it has no speedup, is counted as such rather than as missing, and is
         # left out of the figure (it has no place on the log axis).
-        radix_key = ("nacho_radix", "sparse_y", "standard")
-        segmented_key = ("nacho", "sparse_y", "standard")
+        radix_key = ("nacho_radix", "sparse_y")
+        segmented_key = ("nacho", "sparse_y")
         contributions = [None if pd.isna(c) else c for c in results["contributions"]]
         no_contributions = [c == 0 for c in contributions]
         radix_speedups, radix_correct = [], []
@@ -568,7 +532,7 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True):
         # Device-wide radix sort against cuSPARSE and against the segmented sort, over the
         # matrices where both completed and both are correct; the rest are counted.
         for baseline_key, baseline_label in (
-            (("cusparse", "sparse_y", "library"), "cuSPARSE"),
+            (("cusparse", "sparse_y"), "cuSPARSE"),
             (segmented_key, "Nacho segmented sort"),
         ):
             pairs, incomplete, incorrect = [], 0, []
