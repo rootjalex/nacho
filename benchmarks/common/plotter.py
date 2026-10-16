@@ -103,6 +103,12 @@ def plot(nnz, manual, cusparse, pytorch, name):
     plt.close()
 
 
+def _legend_above(handles, labels):
+    """The legend in a band above the axes, so it never covers data."""
+    plt.legend(handles, labels, loc="lower left", bbox_to_anchor=(0, 1.02, 1, 0),
+               mode="expand", ncol=3, borderaxespad=0, markerscale=5)
+
+
 def plot_scatter(filename, x_data, x_label, nacho, cusparse=None, pytorch=None, taco=None,
                  unfused=None, lbs=None, pytorch_as_mkl=False, save=True):
     """Runtime against x_data for each implementation, on log-log axes.
@@ -152,8 +158,7 @@ def plot_scatter(filename, x_data, x_label, nacho, cusparse=None, pytorch=None, 
     handles, labels = axes.get_legend_handles_labels()
     order = ([labels.index("Nacho")] if "Nacho" in labels else []) + \
             [i for i, label in enumerate(labels) if label != "Nacho"]
-    plt.legend([handles[i] for i in order], [labels[i] for i in order],
-               loc="upper left", markerscale=5)
+    _legend_above([handles[i] for i in order], [labels[i] for i in order])
     plt.grid(True)
 
     _save_figure(filename, bbox_inches="tight", pad_inches=.02)
