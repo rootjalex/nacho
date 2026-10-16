@@ -18,3 +18,6 @@ void gpu_spmv_dense_x_cusparse_f32(int m, int k, int *colOffsA, int *rowIndsA,
 void gpu_spmv_dense_x_lbs_f32(int m, int k, int *colOffsA, int *rowIndsA,
                               float *ValsA, int64_t nnzA, float *x, float *&y,
                               int num_blocks, int threads_per_block);
+
+// The occupancy-guided num_blocks x threads_per_block for gpu_spmv_dense_x_lbs_f32.
+void gpu_spmv_dense_x_lbs_launch_config(int &num_blocks, int &threads_per_block);

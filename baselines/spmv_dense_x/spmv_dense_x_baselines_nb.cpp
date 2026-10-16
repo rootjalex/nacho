@@ -1,6 +1,8 @@
 #include "baseline_types.h"
 #include "spmv_dense_x/spmv_dense_x_baselines.h"
 
+#include <nanobind/stl/pair.h>
+
 namespace nacho {
 namespace baselines {
 
@@ -52,6 +54,12 @@ ArrayGPU<float> gpu_spmv_dense_x_lbs(const CSRGpu &a,
     return adopt_gpu<float>(y, static_cast<size_t>(m));
 }
 
+std::pair<int32_t, int32_t> gpu_spmv_dense_x_lbs_launch_config() {
+    int num_blocks = 0, threads_per_block = 0;
+    ::gpu_spmv_dense_x_lbs_launch_config(num_blocks, threads_per_block);
+    return {num_blocks, threads_per_block};
+}
+
 } // namespace
 
 void register_spmv_dense_x_baselines(nb::module_ &m) {
@@ -59,6 +67,7 @@ void register_spmv_dense_x_baselines(nb::module_ &m) {
     m.def("gpu_spmv_dense_x_lbs_f32", &gpu_spmv_dense_x_lbs, nb::arg("a"),
           nb::arg("x"), nb::arg("num_blocks") = 256,
           nb::arg("threads_per_block") = 256);
+    m.def("gpu_spmv_dense_x_lbs_launch_config", &gpu_spmv_dense_x_lbs_launch_config);
 }
 
 } // namespace baselines

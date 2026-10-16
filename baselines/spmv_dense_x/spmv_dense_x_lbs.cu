@@ -12,6 +12,8 @@
 
 #include <cuda_runtime.h>
 
+#include <utility>
+
 namespace {
 
 // Largest j in [0, k) with colOffs[j] <= p. Empty columns share an offset with
@@ -65,4 +67,17 @@ void gpu_spmv_dense_x_lbs_f32(int m, int k, int *colOffsA, int *rowIndsA,
     spmv_lbs_kernel<<<num_blocks, threads_per_block, 0, stream>>>(
         k, colOffsA, rowIndsA, ValsA, nnzA, x, y);
     CHECK_CUDA(cudaGetLastError());
+}
+
+void gpu_spmv_dense_x_lbs_launch_config(int &num_blocks, int &threads_per_block) {
+    // The block size cudaOccupancyMaxPotentialBlockSize recommends for the kernel, and the
+    // minimum grid it reports for that block size (enough blocks to fill every SM). Computed
+    // once: nacho runs on a single device.
+    static const std::pair<int, int> config = [] {
+        int min_grid = 0, block = 0;
+        CHECK_CUDA(cudaOccupancyMaxPotentialBlockSize(&min_grid, &block, spmv_lbs_kernel, 0, 0));
+        return std::make_pair(min_grid, block);
+    }();
+    num_blocks = config.first;
+    threads_per_block = config.second;
 }
