@@ -1,7 +1,12 @@
 """Comparing generated CSR results against PyTorch, and summarising runtimes."""
 
+import contextlib
+import sys
+
 import numpy as np
 import torch
+
+import config
 
 
 def csr_equal(result, reference):
@@ -244,3 +249,38 @@ def summarize_speedups(tag, label, speedups, correct, ids):
     print(f"    Max:     {values.max():.4f}x  ({names[int(values.argmax())]})")
     print(f"    faster (>1x): {np.mean(values > 1) * 100:.1f}%   "
           f"slower (<1x): {np.mean(values < 1) * 100:.1f}%")
+
+
+class _Tee:
+    """A stream that writes to several streams."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, text):
+        for stream in self.streams:
+            stream.write(text)
+
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+
+@contextlib.contextmanager
+def summary_file(filename, save=True):
+    """Everything printed inside the block is also written to config.RESULTS_DIR /
+    filename, so a sweep's end-of-run summaries are kept with its figures. With save
+    False, nothing is written."""
+    if not save:
+        yield
+        return
+    config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = config.RESULTS_DIR / filename
+    with open(path, "w") as file:
+        terminal = sys.stdout
+        sys.stdout = _Tee(terminal, file)
+        try:
+            yield
+        finally:
+            sys.stdout = terminal
+    print(f"Saved summary: {path}")

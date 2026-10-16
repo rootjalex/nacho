@@ -40,7 +40,7 @@ import torch
 import nacho
 
 import config
-from common.compare import summarize, summarize_speedups
+from common.compare import summarize, summarize_speedups, summary_file
 from common.parser import load_csc, matrix_list
 from common.plotter import OCCUPANCY_SPEEDUP_STYLES, plot_scatter, plot_speedup
 from common.timing import flush_gpu_state, gpu_time, launch_args, parse_sweep_args
@@ -395,57 +395,62 @@ def benchmark_spmv(start, end, save_and_plot=True, occupancy=False):
     finally:
         occupancy_csv.close()
 
-    # Plotting and summarizing results
-    if save_and_plot:
-        plot_scatter(
-            f"spmv_dense_x{start}-{end}",
-            nnz_totals,
-            "nnz(A)",
-            nacho=nacho_runtimes,
-            cusparse=cusparse_runtimes,
-            lbs=lbs_runtimes,
+    # The summaries are printed and also saved: the standard ones to one file and, with
+    # --occupancy, the occupancy experiment's to another.
+    with summary_file(f"spmv_dense_x{start}-{end}_summary.txt", save=save_and_plot):
+        # Plotting and summarizing results
+        if save_and_plot:
+            plot_scatter(
+                f"spmv_dense_x{start}-{end}",
+                nnz_totals,
+                "nnz(A)",
+                nacho=nacho_runtimes,
+                cusparse=cusparse_runtimes,
+                lbs=lbs_runtimes,
+            )
+
+        # Nacho vs cuSPARSE
+        both = [
+            (n, c)
+            for n, c in zip(nacho_runtimes, cusparse_runtimes)
+            if n is not None and c is not None
+        ]
+        summarize(
+            f"gpu spmv {start}-{end}",
+            [n for n, _ in both],
+            "cuSPARSE",
+            [c for _, c in both],
+            failed,
         )
 
-    # Nacho vs cuSPARSE
-    both = [
-        (n, c)
-        for n, c in zip(nacho_runtimes, cusparse_runtimes)
-        if n is not None and c is not None
-    ]
-    summarize(
-        f"gpu spmv {start}-{end}",
-        [n for n, _ in both],
-        "cuSPARSE",
-        [c for _, c in both],
-        failed,
-    )
+        # Nacho vs LBS
+        both = [
+            (n, c)
+            for n, c in zip(nacho_runtimes, lbs_runtimes)
+            if n is not None and c is not None
+        ]
+        summarize(
+            f"gpu spmv {start}-{end}",
+            [n for n, _ in both],
+            "LBS",
+            [c for _, c in both],
+            failed,
+        )
 
-    # Nacho vs LBS
-    both = [
-        (n, c)
-        for n, c in zip(nacho_runtimes, lbs_runtimes)
-        if n is not None and c is not None
-    ]
-    summarize(
-        f"gpu spmv {start}-{end}",
-        [n for n, _ in both],
-        "LBS",
-        [c for _, c in both],
-        failed,
-    )
-
-    print(
-        f"  incomplete: nacho {sum(t is None for t in nacho_runtimes)}, "
-        f"cuSPARSE {sum(t is None for t in cusparse_runtimes)}, "
-        f"LBS {sum(t is None for t in lbs_runtimes)}, "
-        f"of {len(nnz_totals)} products"
-    )
+        print(
+            f"  incomplete: nacho {sum(t is None for t in nacho_runtimes)}, "
+            f"cuSPARSE {sum(t is None for t in cusparse_runtimes)}, "
+            f"LBS {sum(t is None for t in lbs_runtimes)}, "
+            f"of {len(nnz_totals)} products"
+        )
 
     if occupancy:
-        _report_occupancy(start, end, save_and_plot, nnz_totals, nacho_runtimes,
-                          cusparse_runtimes, lbs_runtimes, nacho_occ_runtimes,
-                          lbs_occ_runtimes, failed_occ, launch, occupancy_launch,
-                          occupancy_matrices)
+        with summary_file(f"spmv_dense_x{start}-{end}_occupancy_summary.txt",
+                          save=save_and_plot):
+            _report_occupancy(start, end, save_and_plot, nnz_totals, nacho_runtimes,
+                              cusparse_runtimes, lbs_runtimes, nacho_occ_runtimes,
+                              lbs_occ_runtimes, failed_occ, launch, occupancy_launch,
+                              occupancy_matrices)
 
     return failed
 

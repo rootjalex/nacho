@@ -47,7 +47,7 @@ import torch
 import nacho
 
 import config
-from common.compare import summarize, summarize_speedups
+from common.compare import summarize, summarize_speedups, summary_file
 from common.parser import load_csc, matrix_list
 from common.plotter import OCCUPANCY_SPEEDUP_STYLES, plot_scatter, plot_speedup
 from common.timing import flush_gpu_state, gpu_time, launch_args, parse_sweep_args
@@ -462,49 +462,54 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
     def column(name, output):
         return [None if pd.isna(t) else t for t in results[f"{name}_{output}_ms"]]
 
-    # Plotting and summarizing results
-    if save_and_plot:
-        config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        results.to_csv(
-            config.RESULTS_DIR / f"spmv_sparse_x_gpu_{start}-{end}.csv", index=False
-        )
+    # The summaries are printed and also saved: the standard ones to one file and, with
+    # --occupancy, the occupancy experiment's to another.
+    with summary_file(f"spmv_sparse_x_gpu_{start}-{end}_summary.txt", save=save_and_plot):
+        # Plotting and summarizing results
+        if save_and_plot:
+            config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+            results.to_csv(
+                config.RESULTS_DIR / f"spmv_sparse_x_gpu_{start}-{end}.csv", index=False
+            )
+            for output in OUTPUTS:
+                plot_scatter(
+                    f"spmv_sparse_x_{output}_gpu_{start}-{end}",
+                    list(results["nnz_A"]),
+                    "nnz(A)",
+                    nacho=column("nacho", output),
+                    cusparse=column("cusparse", output),
+                )
+
         for output in OUTPUTS:
-            plot_scatter(
-                f"spmv_sparse_x_{output}_gpu_{start}-{end}",
-                list(results["nnz_A"]),
-                "nnz(A)",
-                nacho=column("nacho", output),
-                cusparse=column("cusparse", output),
+            both = [
+                (n, c)
+                for n, c in zip(column("nacho", output), column("cusparse", output))
+                if n is not None and c is not None
+            ]
+            summarize(
+                f"gpu spmv_sparse_x {output.replace('_', '-')} {start}-{end}",
+                [n for n, _ in both],
+                "cuSPARSE",
+                [c for _, c in both],
+                failed,
             )
 
-    for output in OUTPUTS:
-        both = [
-            (n, c)
-            for n, c in zip(column("nacho", output), column("cusparse", output))
-            if n is not None and c is not None
-        ]
-        summarize(
-            f"gpu spmv_sparse_x {output.replace('_', '-')} {start}-{end}",
-            [n for n, _ in both],
-            "cuSPARSE",
-            [c for _, c in both],
-            failed,
+        print(
+            "  incomplete: "
+            + ", ".join(
+                f"{name} {output.replace('_', '-')} "
+                f"{sum(t is None for t in column(name, output))}"
+                for name in IMPLEMENTATIONS
+                for output in OUTPUTS
+            )
+            + f", of {len(results)} products"
         )
-
-    print(
-        "  incomplete: "
-        + ", ".join(
-            f"{name} {output.replace('_', '-')} "
-            f"{sum(t is None for t in column(name, output))}"
-            for name in IMPLEMENTATIONS
-            for output in OUTPUTS
-        )
-        + f", of {len(results)} products"
-    )
 
     if occupancy:
-        _report_occupancy(start, end, save_and_plot, failed_occ, launch, occupancy_launch,
-                          occupancy_matrices)
+        with summary_file(f"spmv_sparse_x_gpu_{start}-{end}_occupancy_summary.txt",
+                          save=save_and_plot):
+            _report_occupancy(start, end, save_and_plot, failed_occ, launch, occupancy_launch,
+                              occupancy_matrices)
 
     return failed
 
