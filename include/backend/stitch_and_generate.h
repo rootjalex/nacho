@@ -121,6 +121,12 @@ namespace backend {
 
         void close_files();
 
+        // Extra code close_files() writes after the entry point: declarations at the end
+        // of the header's namespace, definitions at the end of the source's. Empty unless
+        // a backend has more to emit.
+        virtual std::string extra_header_declarations() const { return ""; }
+        virtual std::string extra_source_definitions() const { return ""; }
+
         void stitch_tensor_def(llir::lType type) {add_to_header_file(type);};
         virtual void stitch_result_tensor_def(llir::lType type) {add_to_header_file(type);};
 
@@ -378,6 +384,21 @@ namespace backend {
         void generate_work_offsets_scan(LoopNum previous_sparse_intersection, LoopNum current_sparse_intersection) override;
 
         llir::lStmt generate_total_work_from_offsets_statement(llir::lExpr index_expr) override;
+
+        // A kernel the entry point launches with the caller's num_blocks x threads_per_block
+        // (or, for the contraction, with its threads_per_block): its name and a
+        // function-pointer expression for its instantiated __global__ overload.
+        struct LaunchedKernel {
+            std::string name;
+            std::string pointer;
+            bool compute;  // a compute_* kernel; used if the kernels' recommendations differ
+        };
+        std::vector<LaunchedKernel> launched_kernels;
+
+        // <name>_gpu_launch_config(): the occupancy-guided launch configuration for this
+        // entry point, computed once (see nacho_occupancy_launch).
+        std::string extra_header_declarations() const override;
+        std::string extra_source_definitions() const override;
     };
 
 } // namespace backend

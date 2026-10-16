@@ -322,6 +322,7 @@ namespace backend {
         Printer header_printer(header_file);
         header_file << "\n";
         header_printer.print(llir::Function::declaration(main_func.args, main_func.ret_type, main_func.name));
+        header_file << extra_header_declarations();
         header_file << "\n#undef __runnable__\n";
         header_file << "} // namespace " << name << std::endl;
         header_file.close();
@@ -338,6 +339,7 @@ namespace backend {
         printer.print(llir::Function::make(main_func.generics, main_func.attributes, main_func.args,
                                             main_func.ret_type, main_func.name,
                                             llir::Sequence::make(main_func.body)));
+        source_file << extra_source_definitions();
         source_file << "} // namespace " << name << std::endl;
         source_file.close();
     }

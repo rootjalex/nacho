@@ -1,5 +1,7 @@
 #include "backend/stitch_and_generate.h"
 
+#include <sstream>
+
 namespace nacho {
 namespace backend {
 
@@ -308,6 +310,13 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
                 << "Kernel '" << name << "': unsubstituted placeholder in `" << emitted << "`";
             main_func.body.emplace_back(llir::RawStmt::make(emitted));
         }
+
+        // These size their grids from the work themselves but share threads_per_block.
+        launched_kernels.push_back({"mark_heads_kernel", "(const void*)mark_heads_kernel<int32_t>", false});
+        if (has_outer) {
+            launched_kernels.push_back({"extract_offsets_kernel", "(const void*)extract_offsets_kernel<int32_t>", false});
+        }
+        launched_kernels.push_back({"reduce_values_kernel", "(const void*)reduce_values_kernel<int32_t, float>", false});
     }
 
     llir::lStmt StitchAndGenerateGPU::scatter_header_functions() {
@@ -691,7 +700,41 @@ __global__ void reduce_values_kernel(
                                             new_kernel_func.ret_type, new_kernel_func.name,
                                             llir::Sequence::make(new_kernel_func.body)));
 
+        // The name also has a __device__ overload taking thread_id, so the pointer names the
+        // __global__ one by casting to its signature.
+        std::ostringstream signature;
+        Printer(signature).print(llir::Function::declaration(new_kernel_func.args, void_type, "kernel"));
+        const std::string declared = signature.str();
+        const size_t open = declared.find("kernel(");
+        const size_t close = declared.rfind(')');
+        internal_assert(open != std::string::npos && close != std::string::npos && close > open)
+            << "Kernel '" << name << "': cannot read the signature of " << new_kernel_func.name;
+        launched_kernels.push_back({new_kernel_func.name,
+                                    "(const void*)static_cast<void (*)" + declared.substr(open + 6, close - open - 5) +
+                                        ">(" + new_kernel_func.name + "<int32_t, float>)",
+                                    new_kernel_func.name.rfind("compute_", 0) == 0});
+
         return llir::lFunctionCall::make(new_kernel_func.name+"<int32_t, float><<<num_blocks, threads_per_block, 0, stream>>>", new_kernel_call_args);
+    }
+
+    std::string StitchAndGenerateGPU::extra_header_declarations() const {
+        return "\n// Occupancy-guided num_blocks / threads_per_block for " + main_func.name +
+               ", computed once.\nNachoLaunchConfig " + main_func.name + "_launch_config();\n";
+    }
+    // Every kernel the entry point launches with the compiler-controlled configuration is
+    // queried; nacho_occupancy_launch returns their shared recommendation, or the compute
+    // kernels' if the others differ from it.
+    std::string StitchAndGenerateGPU::extra_source_definitions() const {
+        internal_assert(!launched_kernels.empty()) << "Kernel '" << name << "': GPU entry point launches no kernels";
+        std::string out = "\nNachoLaunchConfig " + main_func.name + "_launch_config() {\n" +
+                          "  return nacho_cached_launch_config([] {\n" +
+                          "    return nacho_occupancy_launch(\"" + main_func.name + "\", {\n";
+        for (size_t k = 0; k < launched_kernels.size(); ++k) {
+            out += std::string(k ? ",\n" : "") + "        {\"" + launched_kernels[k].name + "\", " +
+                   launched_kernels[k].pointer + (launched_kernels[k].compute ? ", true}" : ", false}");
+        }
+        out += "});\n  });\n}\n";
+        return out;
     }
 
     void StitchAndGenerateGPU::generate_prefix_sum_calls(LoopNum previous_sparse_intersection, LoopNum current_sparse_intersection) {

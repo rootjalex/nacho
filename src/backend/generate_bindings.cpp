@@ -282,8 +282,11 @@ void generate_bindings(const BindingSpec &spec) {
     const std::string wrapper_suffix = spec.is_cpu ? "_nb.cpp" : "_nb.cu";
     std::ofstream out = open_generated(spec.kernel_name + "_" + spec.target_tag + wrapper_suffix);
     out << "#include \"nacho_types.h\"\n";
-    out << "#include \"" << header << "\"\n\n";
-    out << "namespace {\n\n";
+    out << "#include \"" << header << "\"\n";
+    if (!spec.is_cpu) {
+        out << "\n#include <nanobind/stl/pair.h>\n";
+    }
+    out << "\nnamespace {\n\n";
 
     out << result_class.class_name << " " << spec.python_name << "(";
     for (size_t i = 0; i < operands.size(); ++i) {
@@ -312,6 +315,13 @@ void generate_bindings(const BindingSpec &spec) {
     out << "    return wrap_" << result_class.class_name << "_" << result_class.index_suffix
         << "(result);\n";
     out << "}\n\n";
+    if (!spec.is_cpu) {
+        // The occupancy-guided (num_blocks, threads_per_block) to pass to the entry point.
+        out << "std::pair<int32_t, int32_t> " << spec.python_name << "_launch_config() {\n";
+        out << "    const NachoLaunchConfig config = " << entry_point << "_launch_config();\n";
+        out << "    return {config.num_blocks, config.threads_per_block};\n";
+        out << "}\n\n";
+    }
     out << "} // namespace\n\n";
 
     out << "void " << register_fn << "(nb::module_ &m) {\n";
@@ -324,6 +334,9 @@ void generate_bindings(const BindingSpec &spec) {
         out << "\"), nb::arg(\"num_blocks\") = 256, nb::arg(\"threads_per_block\") = 256";
     }
     out << ");\n";
+    if (!spec.is_cpu) {
+        out << "    m.def(\"" << spec.python_name << "_launch_config\", &" << spec.python_name << "_launch_config);\n";
+    }
     out << "}\n";
     out.close();
 

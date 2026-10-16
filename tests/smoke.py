@@ -8,6 +8,7 @@ Kernels absent from the build are reported as skipped rather than failing, so th
 whatever subset `./build/compiler --kernels ...` last emitted.
 """
 
+import functools
 import sys
 
 import numpy as np
@@ -395,6 +396,10 @@ CASES = [
 
 DEVICES = ["cpu", "cuda"]
 
+# Set by main(): when true, GPU kernels run with their occupancy-guided launch
+# configuration (<entry point>_launch_config()) instead of the 256x256 default.
+OCCUPANCY = False
+
 
 def entry_point(name, device):
     """Name of the generated wrapper for a kernel on a device."""
@@ -402,12 +407,24 @@ def entry_point(name, device):
 
 
 def kernel(name, device):
-    return getattr(nacho, entry_point(name, device))
+    entry = getattr(nacho, entry_point(name, device))
+    if OCCUPANCY and device != "cpu":
+        num_blocks, threads_per_block = launch_config(name)
+        return functools.partial(entry, num_blocks=num_blocks, threads_per_block=threads_per_block)
+    return entry
+
+
+def launch_config(name):
+    return getattr(nacho, entry_point(name, "cuda") + "_launch_config")()
 
 
 def main():
+    global OCCUPANCY
     failures = 0
-    for device in DEVICES:
+    # Each device at the default launch configuration, then the GPU again at the
+    # occupancy-guided one.
+    for device, occupancy in [(device, False) for device in DEVICES] + [("cuda", True)]:
+        OCCUPANCY = occupancy
         for name, run in CASES:
             kernel_name, _, variant = name.partition(" ")
             entry = entry_point(kernel_name, device)
@@ -416,6 +433,8 @@ def main():
                 print(f"  SKIP  {label} (not in this build)")
                 continue
             try:
+                if occupancy:
+                    label += " [occupancy %dx%d]" % launch_config(kernel_name)
                 actual, expected = run(device)
             except Exception as error:  # noqa: BLE001 - report and keep going
                 print(f"  ERROR {label}: {type(error).__name__}: {error}")

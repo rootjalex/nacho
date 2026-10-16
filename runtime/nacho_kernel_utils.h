@@ -21,6 +21,7 @@
 #include <cuda/std/tuple>
 #include <cuda_runtime.h>
 
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -64,6 +65,96 @@ inline void nacho_cuda_malloc(void **address, size_t bytes, cudaStream_t stream,
 
 #define NACHO_CUDA_MALLOC(address, bytes, stream) \
     nacho_cuda_malloc((void **)(address), (bytes), (stream), #address, __FILE__, __LINE__)
+
+// A grid and block size for an entry point's num_blocks / threads_per_block arguments.
+struct NachoLaunchConfig {
+    int32_t num_blocks;
+    int32_t threads_per_block;
+};
+
+inline void nacho_check_cuda(cudaError_t error, const char *what) {
+    if (error != cudaSuccess) {
+        throw std::runtime_error(std::string("nacho: ") + what + ": " + cudaGetErrorString(error));
+    }
+}
+
+// A kernel an entry point launches with its threads_per_block (and, except for the
+// contraction kernels, its num_blocks).
+struct NachoKernel {
+    const char *name;
+    const void *function;
+    bool compute;  // a compute_* kernel, as opposed to partition/precompute/contraction
+};
+
+// The occupancy-guided launch configuration for an entry point on the current device.
+// cudaOccupancyMaxPotentialBlockSize is queried separately for every kernel in `kernels`:
+// the block size that maximizes its theoretical occupancy, and the minimum grid that
+// fills every SM at that block size. If all kernels agree, that is the configuration.
+// If they do not, the compute kernels' recommendation is used, since they do the
+// per-nonzero work; if the compute kernels themselves disagree, this throws, listing
+// every kernel's recommendation.
+//
+// The chosen block size is then checked, not adjusted: it must be within every kernel's
+// maxThreadsPerBlock and a whole number of warps (reduce_values_kernel is
+// warp-synchronous). Theoretical occupancy only: not a workload-dependent or empirically
+// tuned choice.
+inline NachoLaunchConfig nacho_occupancy_launch(const char *entry,
+                                                std::initializer_list<NachoKernel> kernels) {
+    std::string recommendations;
+    bool have_all = false, all_agree = true, have_compute = false, compute_agree = true;
+    NachoLaunchConfig all = {0, 0}, compute = {0, 0};
+    for (const NachoKernel &kernel : kernels) {
+        int min_grid = 0, block = 0;
+        nacho_check_cuda(cudaOccupancyMaxPotentialBlockSize(&min_grid, &block, kernel.function, 0, 0),
+                         "cudaOccupancyMaxPotentialBlockSize");
+        const NachoLaunchConfig recommended = {min_grid, block};
+        recommendations += std::string("\n  ") + kernel.name + ": minGridSize=" +
+                           std::to_string(min_grid) + " blockSize=" + std::to_string(block);
+        auto same = [&](const NachoLaunchConfig &other) {
+            return other.num_blocks == min_grid && other.threads_per_block == block;
+        };
+        all_agree = all_agree && (!have_all || same(all));
+        if (!have_all) { all = recommended; have_all = true; }
+        if (kernel.compute) {
+            compute_agree = compute_agree && (!have_compute || same(compute));
+            if (!have_compute) { compute = recommended; have_compute = true; }
+        }
+    }
+    if (!have_all) {
+        throw std::runtime_error(std::string("nacho: ") + entry + " launches no kernels");
+    }
+    if (!all_agree && !(have_compute && compute_agree)) {
+        throw std::runtime_error(std::string("nacho: ") + entry +
+                                 ": kernels' occupancy recommendations differ and there is no "
+                                 "single compute-kernel recommendation to use:" + recommendations);
+    }
+    const NachoLaunchConfig chosen = all_agree ? all : compute;
+
+    if (chosen.threads_per_block % 32 != 0) {
+        throw std::runtime_error(std::string("nacho: ") + entry +
+                                 ": recommended block size is not a multiple of 32:" + recommendations);
+    }
+    for (const NachoKernel &kernel : kernels) {
+        cudaFuncAttributes attributes;
+        nacho_check_cuda(cudaFuncGetAttributes(&attributes, kernel.function), "cudaFuncGetAttributes");
+        if (chosen.threads_per_block > attributes.maxThreadsPerBlock) {
+            throw std::runtime_error(std::string("nacho: ") + entry + ": block size " +
+                                     std::to_string(chosen.threads_per_block) + " exceeds " +
+                                     kernel.name + "'s maxThreadsPerBlock of " +
+                                     std::to_string(attributes.maxThreadsPerBlock) + ":" +
+                                     recommendations);
+        }
+    }
+    return chosen;
+}
+
+// Computes the launch configuration once. Nacho runs on a single device, and each
+// generated entry point passes its own lambda type, so each gets its own copy.
+template <typename Compute>
+inline NachoLaunchConfig nacho_cached_launch_config(Compute compute) {
+    static const NachoLaunchConfig config = compute();
+    return config;
+}
 
 #else
 
