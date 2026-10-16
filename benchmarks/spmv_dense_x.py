@@ -24,7 +24,16 @@ chunks. A matrix that still does not fit is recorded as incomplete.
 
     python benchmarks/spmv_dense_x.py                         # every usable matrix
     python benchmarks/spmv_dense_x.py --start 0 --end 1300    # the first 1,300
+    python benchmarks/spmv_dense_x.py --start 1388            # evaluation: nnz(A) >= 10^6
     python benchmarks/spmv_dense_x.py --occupancy             # compare launch configurations
+
+Evaluation sweeps start at --start 1388, the first matrix with nnz(A) >= 10^6 in the
+nnz-sorted matrix list (324 of the 1,712 usable matrices; --start 1280, nnz >= 5 * 10^5,
+keeps 432). Below that, a call takes ~10-15 us and is dominated by host-side overhead
+(kernel launches, allocation, memset) rather than GPU work, so it measures the launch
+path, not the kernels. Such short calls are also too brief for the single warmup call to
+bring an idle GPU's clocks back up. The indices assume the current SuiteSparse
+directory; if matrices are added or removed, find the first one at the nnz threshold.
 
 With --occupancy, benchmark Nacho and LBS using both default and
 CUDA occupancy-guided launch configurations.

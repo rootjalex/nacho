@@ -24,9 +24,11 @@
 set -u
 
 # Single quotes, so a $VARIABLE in a command expands when the job runs, not here.
+# Evaluation sweeps start at --start 1388, the first matrix with nnz(A) >= 10^6; smaller
+# ones measure launch overhead rather than the GPU (see the benchmarks' docstrings).
 JOBS=(
-    'spmv_dense_x_occupancy|python benchmarks/spmv_dense_x.py --occupancy'
-    'spmv_sparse_x_occupancy|python benchmarks/spmv_sparse_x.py --occupancy'
+    'spmv_dense_x_occupancy|python benchmarks/spmv_dense_x.py --occupancy --start 1388'
+    'spmv_sparse_x_occupancy|python benchmarks/spmv_sparse_x.py --occupancy --start 1388'
 )
 
 CONDA_ENV=${CONDA_ENV:-nacho_env}
