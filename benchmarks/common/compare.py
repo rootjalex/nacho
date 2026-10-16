@@ -227,10 +227,10 @@ def summarize(tag, nacho_runtimes, baseline_label, baseline_runtimes, failed,
     print(rule)
 
 
-def summarize_speedups(tag, label, speedups, correct, ids, heading="OCCUPANCY SPEEDUP",
+def summarize_speedups(tag, label, speedups, correct, ids, heading="SPEEDUP",
                        skipped=None, skipped_label="skipped"):
-    """Print the distribution of one implementation's per-matrix speedups (e.g. default
-    over occupancy latency, paired by matrix). speedups has None where a measurement is
+    """Print the distribution of one implementation's per-matrix speedups (e.g. one
+    configuration's latency over another's, paired by matrix). speedups has None where a measurement is
     missing; correct says whether both measurements behind each were correct; ids name
     the matrices. skipped, if given, flags matrices with no speedup to report for a reason
     other than a missing measurement (e.g. nothing to sort); they are counted under

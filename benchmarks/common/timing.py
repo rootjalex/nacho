@@ -89,6 +89,16 @@ def timer_for(device):
     return gpu_time if device == "cuda" else cpu_time
 
 
+def gpu_launch(launch_config):
+    """(num_blocks, threads_per_block) to launch a GPU kernel with: config.FIXED_LAUNCH if
+    set (both NACHO_NUM_BLOCKS and NACHO_THREADS_PER_BLOCK given), otherwise the kernel's
+    occupancy-guided configuration, from launch_config() (e.g.
+    nacho.gpu_spmv_dense_x_f32_launch_config)."""
+    if config.FIXED_LAUNCH is not None:
+        return tuple(config.FIXED_LAUNCH)
+    return tuple(launch_config())
+
+
 def launch_args(device):
     """Trailing launch arguments for a generated kernel call, empty on the CPU.
 

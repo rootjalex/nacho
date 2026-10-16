@@ -1,6 +1,7 @@
 #include "baseline_types.h"
 #include "spmv_dense_x/spmv_dense_x_baselines.h"
 
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 
 namespace nacho {
@@ -35,8 +36,13 @@ ArrayGPU<float> gpu_spmv_dense_x_cusparse(const CSRGpu &a,
 
 ArrayGPU<float> gpu_spmv_dense_x_lbs(const CSRGpu &a,
                                      const ArrayGPU<float> &x,
-                                     int32_t num_blocks,
-                                     int32_t threads_per_block) {
+                                     std::optional<int32_t> num_blocks,
+                                     std::optional<int32_t> threads_per_block) {
+    // A launch argument left out (None) comes from LBS's occupancy-guided configuration.
+    int default_blocks = 0, default_threads = 0;
+    if (!num_blocks || !threads_per_block) {
+        ::gpu_spmv_dense_x_lbs_launch_config(default_blocks, default_threads);
+    }
 
     float *y = nullptr;
 
@@ -48,8 +54,9 @@ ArrayGPU<float> gpu_spmv_dense_x_lbs(const CSRGpu &a,
                              const_cast<int32_t *>(a.indices.data()),
                              const_cast<float *>(a.values.data()),
                              static_cast<int64_t>(a.values.shape(0)),
-                             const_cast<float *>(x.data()), y, num_blocks,
-                             threads_per_block);
+                             const_cast<float *>(x.data()), y,
+                             num_blocks.value_or(default_blocks),
+                             threads_per_block.value_or(default_threads));
 
     return adopt_gpu<float>(y, static_cast<size_t>(m));
 }
@@ -65,8 +72,8 @@ std::pair<int32_t, int32_t> gpu_spmv_dense_x_lbs_launch_config() {
 void register_spmv_dense_x_baselines(nb::module_ &m) {
     m.def("gpu_spmv_dense_x_cusparse_f32", &gpu_spmv_dense_x_cusparse);
     m.def("gpu_spmv_dense_x_lbs_f32", &gpu_spmv_dense_x_lbs, nb::arg("a"),
-          nb::arg("x"), nb::arg("num_blocks") = 256,
-          nb::arg("threads_per_block") = 256);
+          nb::arg("x"), nb::arg("num_blocks") = nb::none(),
+          nb::arg("threads_per_block") = nb::none());
     m.def("gpu_spmv_dense_x_lbs_launch_config", &gpu_spmv_dense_x_lbs_launch_config);
 }
 

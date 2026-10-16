@@ -267,14 +267,6 @@ def plot_scatter(filename, x_data, x_label, nacho, cusparse=None, pytorch=None, 
 SPEEDUP_TICKS = [1 / 16, 1 / 8, 0.25, 0.5, 1, 2, 4, 8, 16]
 
 
-# Styles of the occupancy speedup plots (T_default / T_occupancy), shared by the benchmarks
-# that draw one.
-OCCUPANCY_SPEEDUP_STYLES = {
-    "Nacho (occupancy)": {"color": "#56B4E9", "marker": "o"},
-    "LBS (occupancy)": {"color": "#E69F00", "marker": "o"},
-}
-
-
 def plot_speedup(filename, x_data, x_label, y_label, series, point_ids=None, save=True,
                  styles=None):
     """Per-point speedup against x_data: log x-axis, log y-axis, a reference line at 1x.

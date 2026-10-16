@@ -27,8 +27,8 @@ set -u
 # Evaluation sweeps start at --start 1388, the first matrix with nnz(A) >= 10^6; smaller
 # ones measure launch overhead rather than the GPU (see the benchmarks' docstrings).
 JOBS=(
-    'spmv_dense_x_occupancy|python benchmarks/spmv_dense_x.py --occupancy --start 1388'
-    'spmv_sparse_x_occupancy|python benchmarks/spmv_sparse_x.py --occupancy --start 1388'
+    'spmv_dense_x|python benchmarks/spmv_dense_x.py --start 1388'
+    'spmv_sparse_x|python benchmarks/spmv_sparse_x.py --start 1388'
 )
 
 CONDA_ENV=${CONDA_ENV:-nacho_env}
