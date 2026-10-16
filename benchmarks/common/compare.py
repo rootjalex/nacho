@@ -227,20 +227,25 @@ def summarize(tag, nacho_runtimes, baseline_label, baseline_runtimes, failed,
     print(rule)
 
 
-def summarize_speedups(tag, label, speedups, correct, ids):
+def summarize_speedups(tag, label, speedups, correct, ids, heading="OCCUPANCY SPEEDUP",
+                       skipped=None, skipped_label="skipped"):
     """Print the distribution of one implementation's per-matrix speedups (e.g. default
     over occupancy latency, paired by matrix). speedups has None where a measurement is
     missing; correct says whether both measurements behind each were correct; ids name
-    the matrices. Statistics cover the speedups that are present and correct; the
-    missing and incorrect ones are counted, not dropped silently."""
-    present = [s is not None for s in speedups]
+    the matrices. skipped, if given, flags matrices with no speedup to report for a reason
+    other than a missing measurement (e.g. nothing to sort); they are counted under
+    skipped_label rather than as missing. Statistics cover the speedups that are present
+    and correct; the rest are counted, not dropped silently."""
+    skipped = skipped or [False] * len(speedups)
+    present = [s is not None and not k for s, k in zip(speedups, skipped)]
     usable = [p and c for p, c in zip(present, correct)]
     values = np.array([s for s, u in zip(speedups, usable) if u], dtype=float)
     names = [i for i, u in zip(ids, usable) if u]
-    print(f"\n  OCCUPANCY SPEEDUP  [{tag}]  {label}")
-    print(f"    matrices: {len(speedups)}, used: {len(values)}, "
-          f"missing: {present.count(False)}, "
-          f"incorrect: {sum(p and not c for p, c in zip(present, correct))}")
+    missing = sum(not p and not k for p, k in zip(present, skipped))
+    print(f"\n  {heading}  [{tag}]  {label}")
+    print(f"    matrices: {len(speedups)}, used: {len(values)}, missing: {missing}, "
+          + (f"{skipped_label}: {sum(skipped)}, " if any(skipped) else "")
+          + f"incorrect: {sum(p and not c for p, c in zip(present, correct))}")
     if values.size == 0:
         return
     print(f"    Geomean: {np.exp(np.mean(np.log(values))):.4f}x   "
@@ -249,6 +254,65 @@ def summarize_speedups(tag, label, speedups, correct, ids):
     print(f"    Max:     {values.max():.4f}x  ({names[int(values.argmax())]})")
     print(f"    faster (>1x): {np.mean(values > 1) * 100:.1f}%   "
           f"slower (<1x): {np.mean(values < 1) * 100:.1f}%")
+
+
+
+# Decades with fewer valid matrices than this are flagged as limited data.
+CROSSOVER_MIN_MATRICES = 5
+
+
+def summarize_crossover(tag, label, x, x_label, speedups, correct):
+    """Print one implementation's per-matrix speedups grouped by decade of x (e.g. the
+    number of elements sorted), and two crossovers, which are different claims:
+
+    - geomean: the lowest decade from which the geomean speedup is above 1x in that
+      decade and every larger one with data. Decades below it where the geomean is also
+      above 1x are listed, since a win there is not sustained.
+    - every matrix: the lowest decade from which the speedup is above 1x on every matrix
+      in that decade and every larger one.
+
+    Each decade's matrix count is printed, and a decade with fewer than
+    CROSSOVER_MIN_MATRICES valid matrices is flagged as limited data; the crossovers are
+    computed the same way regardless. Matrices whose x is zero, whose x or speedup is
+    missing, or whose result is incorrect are left out, and each kind is counted."""
+    zero = [xi is not None and xi <= 0 for xi in x]
+    no_x = sum(zero)
+    missing = sum(not z and (xi is None or s is None) for xi, s, z in zip(x, speedups, zero))
+    incorrect = sum(not z and xi is not None and s is not None and not c
+                    for xi, s, c, z in zip(x, speedups, correct, zero))
+    usable = [(xi, s) for xi, s, c in zip(x, speedups, correct)
+              if s is not None and c and xi is not None and xi > 0]
+    print(f"\n  CROSSOVER  [{tag}]  {label}, by {x_label}")
+    print(f"    matrices: {len(speedups)}, used: {len(usable)}, left out: no {x_label} {no_x}, "
+          f"missing {missing}, incorrect {incorrect}")
+    decades = {}
+    for xi, s in usable:
+        decades.setdefault(int(np.floor(np.log10(xi))), []).append(s)
+    geomean_wins, all_wins = {}, {}
+    for decade in sorted(decades):
+        values = np.array(decades[decade])
+        geomean = float(np.exp(np.mean(np.log(values))))
+        geomean_wins[decade] = geomean > 1
+        all_wins[decade] = bool(np.all(values > 1))
+        limited = "  (limited data)" if len(values) < CROSSOVER_MIN_MATRICES else ""
+        print(f"    {x_label} 1e{decade}-1e{decade + 1}: n={len(values):4d}  "
+              f"geomean={geomean:.3f}x  faster on {np.mean(values > 1) * 100:5.1f}%{limited}")
+
+    def lowest_sustained(wins):
+        return next((d for d in sorted(wins) if all(wins[e] for e in wins if e >= d)), None)
+
+    for name, wins in (("geomean", geomean_wins), ("every matrix", all_wins)):
+        crossover = lowest_sustained(wins)
+        if crossover is None:
+            print(f"    crossover ({name}): none; not faster in the largest decade")
+        else:
+            print(f"    crossover ({name}): faster in every decade from {x_label} 1e{crossover} up")
+    crossover = lowest_sustained(geomean_wins)
+    unsustained = [d for d in sorted(geomean_wins)
+                   if geomean_wins[d] and (crossover is None or d < crossover)]
+    if unsustained:
+        print("    also faster on geomean, but not sustained, in: "
+              + ", ".join(f"1e{d}-1e{d + 1}" for d in unsustained))
 
 
 class _Tee:

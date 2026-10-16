@@ -159,6 +159,47 @@ def _draw_styled_series(filename, x, series, styles):
     return handles, labels, np.concatenate(drawn) if drawn else np.array([])
 
 
+def _save_series_npz(filename, x_data, series, point_ids):
+    arrays = {"x": np.array(x_data)}
+    if point_ids is not None:
+        arrays["point_ids"] = np.array(point_ids)
+    for name, (values, correct) in series.items():
+        key = name.lower().replace(" ", "_")
+        arrays[key] = np.array([np.nan if v is None else v for v in values], dtype=float)
+        arrays[key + "_correct"] = np.array(correct, dtype=bool)
+    np.savez(_results_path(filename, ".npz"), **arrays)
+
+
+def _log10_x_axis(axes):
+    axes.xaxis.set_major_locator(ticker.LogLocator(base=10.0))
+    axes.xaxis.set_major_formatter(ticker.LogFormatterMathtext(base=10.0))
+    axes.xaxis.set_minor_locator(ticker.NullLocator())
+
+
+def plot_runtime(filename, x_data, x_label, series, styles, point_ids=None, save=True):
+    """Runtime against x_data on log-log axes, one styled series per entry of series
+    (name -> (runtimes, correct), see _draw_styled_series), with incorrect results as
+    crosses. Writes the values, correctness flags and point_ids to the .npz."""
+    if save:
+        _save_series_npz(filename, x_data, series, point_ids)
+    plt.figure(figsize=(3.33, 1.15))
+    x = np.array(x_data, dtype=float)
+    handles, labels, _ = _draw_styled_series(filename, x, series, styles)
+    plt.xscale("log")
+    plt.yscale("log")
+    axes = plt.gca()
+    _log10_x_axis(axes)
+    axes.yaxis.set_major_locator(ticker.LogLocator(base=10.0))
+    axes.yaxis.set_major_formatter(ticker.LogFormatterMathtext(base=10.0))
+    axes.yaxis.set_minor_locator(ticker.NullLocator())
+    plt.xlabel(x_label)
+    plt.ylabel("Runtime (ms)")
+    _legend_above(handles, labels, ncol=3, markerscale=1.5, fontsize=7, compact=True)
+    plt.grid(True)
+    _save_figure(filename, bbox_inches="tight", pad_inches=.02)
+    plt.close()
+
+
 def plot_scatter(filename, x_data, x_label, nacho, cusparse=None, pytorch=None, taco=None,
                  unfused=None, lbs=None, pytorch_as_mkl=False, save=True):
     """Runtime against x_data for each implementation, on log-log axes.

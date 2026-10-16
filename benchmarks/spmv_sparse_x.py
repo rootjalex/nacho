@@ -9,6 +9,14 @@ that x selects. Every implementation is timed twice, once per output format:
   indices and their values. Nacho accumulates contributions to the same row
   with its scatter reduction (expand-sort-contract).
 
+Nacho's sparse y is timed twice, sorting the contributions with each of two radix
+sorts. The segmented sort (cub::DeviceSegmentedSort; spmv_sparse_x_sparse_y, the
+default) sorts each large segment with one thread block, over all key bits; SpMSpV has
+a single segment, so one block sorts everything. The device-wide radix sort
+(cub::DeviceRadixSort; spmv_sparse_x_sparse_y_radix, ScatterSort::DeviceRadix)
+distributes the sort across the GPU and processes only the key bits the output size
+needs. Its speedup reflects both differences.
+
 cuSPARSE has no sparse-matrix x sparse-vector SpMV that keeps x sparse: cusparseSpMV
 takes a dense x. The baseline therefore treats x as a sparse one-row matrix and runs
 the sparse x sparse product y^T = x^T * A^T with SpGEMM, where A^T in CSR is the same
@@ -32,12 +40,23 @@ cancel to zero.
     python benchmarks/spmv_sparse_x.py --start 0 --end 1300    # the first 1,300
     python benchmarks/spmv_sparse_x.py --occupancy             # compare launch configurations
 
-With --occupancy, benchmark Nacho using both default and
-CUDA occupancy-guided launch configurations.
+With --occupancy, benchmark Nacho using both default and CUDA occupancy-guided launch
+configurations: dense-y ESC, sparse-y ESC and sparse-y device-wide radix, each at the
+configuration its own kernel's occupancy recommendation gives.
 
-Plots (runtime and speedup vs. nnz(A)), one per output (dense_y, sparse_y):
-    spmv_sparse_x_<output>_gpu_<start>-<end>                    # Nacho, cuSPARSE
-    spmv_sparse_x_<output>_occupancy_speedup_gpu_<start>-<end>  # default / occupancy (Nacho)
+Plots:
+    spmv_sparse_x_dense_y_gpu_<start>-<end>         # dense y: runtime vs nnz(A),
+                                                    # Nacho and cuSPARSE
+    spmv_sparse_x_sparse_y_gpu_<start>-<end>        # sparse y: runtime vs ESC
+                                                    # contributions, Nacho, cuSPARSE,
+                                                    # Nacho (radix)
+    spmv_sparse_x_sparse_y_speedup_gpu_<start>-<end>  # sparse y: speedup over standard
+                                                      # ESC vs ESC contributions, of
+                                                      # Nacho (radix) and, with
+                                                      # --occupancy, Nacho (occupancy)
+                                                      # and Nacho (radix + occupancy)
+  with --occupancy, also:
+    spmv_sparse_x_dense_y_occupancy_speedup_gpu_<start>-<end>  # default / occupancy
 
 Results are also saved as CSV and NPZ files.
 """
@@ -47,9 +66,9 @@ import torch
 import nacho
 
 import config
-from common.compare import summarize, summarize_speedups, summary_file
+from common.compare import summarize, summarize_crossover, summarize_speedups, summary_file
 from common.parser import load_csc, matrix_list
-from common.plotter import OCCUPANCY_SPEEDUP_STYLES, plot_scatter, plot_speedup
+from common.plotter import OCCUPANCY_SPEEDUP_STYLES, plot_runtime, plot_scatter, plot_speedup
 from common.timing import flush_gpu_state, gpu_time, launch_args, parse_sweep_args
 from common.csr import as_nacho_csr, to_baseline_csr
 from common.occupancy import OccupancyCSV, add_occupancy_argument, occupancy_speedups
@@ -74,8 +93,21 @@ ATOL = 1e-6
 # rather than several times the matrix.
 REFERENCE_CHUNK = 1 << 25
 
-IMPLEMENTATIONS = ("nacho", "cusparse")
 OUTPUTS = ("dense_y", "sparse_y")
+# Every timed (implementation, output); the device-wide radix sort only applies to sparse y.
+PRODUCTS = (
+    ("nacho", "dense_y"),
+    ("nacho", "sparse_y"),
+    ("nacho_radix", "sparse_y"),
+    ("cusparse", "dense_y"),
+    ("cusparse", "sparse_y"),
+)
+# The products --occupancy times again at their occupancy-guided launch configurations.
+OCCUPANCY_PRODUCTS = (
+    ("nacho", "dense_y"),
+    ("nacho", "sparse_y"),
+    ("nacho_radix", "sparse_y"),
+)
 
 
 def failure_reason(label, result, reference, tolerance):
@@ -173,8 +205,9 @@ def _check_sparse(label, indices, values, reference):
 
 def _measure_pair(A_csr_t, x_indices, x_values, launch, occupancy=None):
     """Time every implementation, with dense and sparse y, on one product and check
-    each against the reference. With occupancy ({"dense_y": launch, "sparse_y": launch}),
-    also time nacho at those occupancy-guided launch configurations.
+    each against the reference. With occupancy ({product: launch} for every product in
+    OCCUPANCY_PRODUCTS), also time those products at their occupancy-guided launch
+    configurations.
 
     Returns (stats, {(implementation, output): ms}, correct, rows): correct covers the
     standard products, and rows has one entry per implementation, output and launch
@@ -221,6 +254,9 @@ def _measure_pair(A_csr_t, x_indices, x_values, launch, occupancy=None):
         ("nacho", "sparse_y"): lambda: nacho.gpu_spmv_sparse_x_sparse_y_f32(
             A_nacho, x_nacho, *launch
         ),
+        ("nacho_radix", "sparse_y"): lambda: nacho.gpu_spmv_sparse_x_sparse_y_radix_f32(
+            A_nacho, x_nacho, *launch
+        ),
         ("cusparse", "dense_y"): lambda: nacho.gpu_spmv_sparse_x_dense_y_cusparse_f32(
             A_cusparse, x_indices, x_values
         ),
@@ -231,6 +267,7 @@ def _measure_pair(A_csr_t, x_indices, x_values, launch, occupancy=None):
     as_output = {
         ("nacho", "dense_y"): lambda r: r.values,
         ("nacho", "sparse_y"): lambda r: (r.dim_j_indices, r.values),
+        ("nacho_radix", "sparse_y"): lambda r: (r.dim_j_indices, r.values),
         ("cusparse", "dense_y"): lambda r: r,
         ("cusparse", "sparse_y"): lambda r: r,
     }
@@ -257,20 +294,17 @@ def _measure_pair(A_csr_t, x_indices, x_values, launch, occupancy=None):
 
     # Occupancy runs vs reference. These are reported separately and do not affect the
     # standard run's correctness.
-    occupancy_products = {}
-    if occupancy is not None:
-        occupancy_products = {
-            ("nacho", "dense_y"): lambda: nacho.gpu_spmv_sparse_x_dense_y_f32(
-                A_nacho, x_nacho, *occupancy["dense_y"]
-            ),
-            ("nacho", "sparse_y"): lambda: nacho.gpu_spmv_sparse_x_sparse_y_f32(
-                A_nacho, x_nacho, *occupancy["sparse_y"]
-            ),
-        }
+    entry_points = {
+        ("nacho", "dense_y"): nacho.gpu_spmv_sparse_x_dense_y_f32,
+        ("nacho", "sparse_y"): nacho.gpu_spmv_sparse_x_sparse_y_f32,
+        ("nacho_radix", "sparse_y"): nacho.gpu_spmv_sparse_x_sparse_y_radix_f32,
+    }
     occupancy_runtimes, occupancy_verdicts = {}, {}
-    for key, run in occupancy_products.items():
-        label = f"nacho occ {key[1].replace('_', '-')}"
-        occupancy_runtimes[key], occupancy_verdicts[key] = time_and_check(key, label, run)
+    for key in OCCUPANCY_PRODUCTS if occupancy is not None else ():
+        label = f"{key[0].replace('_', ' ')} occ {key[1].replace('_', '-')}"
+        occupancy_runtimes[key], occupancy_verdicts[key] = time_and_check(
+            key, label, lambda run=entry_points[key], key=key: run(A_nacho, x_nacho, *occupancy[key])
+        )
 
     # ------------------------------------------------------------------
     # Report
@@ -280,8 +314,11 @@ def _measure_pair(A_csr_t, x_indices, x_values, launch, occupancy=None):
         return "      -" if ms is None else f"{ms:7.4f}"
 
     print("                  dense-y ms  sparse-y ms  dense-y - sparse-y")
-    for name in IMPLEMENTATIONS:
-        dense_ms, sparse_ms = runtimes[(name, "dense_y")], runtimes[(name, "sparse_y")]
+    for name in ("nacho", "nacho_radix", "cusparse"):
+        dense_ms, sparse_ms = (
+            runtimes.get((name, "dense_y")),
+            runtimes[(name, "sparse_y")],
+        )
         delta = (
             "      -"
             if dense_ms is None or sparse_ms is None
@@ -289,10 +326,10 @@ def _measure_pair(A_csr_t, x_indices, x_values, launch, occupancy=None):
         )
         print(f"  {name:<14} {fmt(dense_ms)}     {fmt(sparse_ms)}      {delta}")
     print(f"  correct={correct}")
-    for (_, output), ms in occupancy_runtimes.items():
-        print(f"  nacho occ {output.replace('_', '-'):<8} {fmt(ms)} ms   "
-              f"correct={occupancy_verdicts[('nacho', output)]}   "
-              "launch=%dx%d" % tuple(occupancy[output]))
+    for key, ms in occupancy_runtimes.items():
+        label = f"{key[0].replace('_', ' ')} occ {key[1].replace('_', '-')}"
+        print(f"  {label:<23} {fmt(ms)} ms   correct={occupancy_verdicts[key]}   "
+              "launch=%dx%d" % tuple(occupancy[key]))
 
     # One row per implementation, output and launch mode, for the occupancy experiment's
     # CSV.
@@ -304,10 +341,11 @@ def _measure_pair(A_csr_t, x_indices, x_values, launch, occupancy=None):
             ("cusparse", output, "library", (None, None),
              runtimes[("cusparse", output)], verdicts[("cusparse", output)]),
         ]
-        if occupancy is not None:
-            timed.append(("nacho", output, "occupancy", occupancy[output],
-                          occupancy_runtimes[("nacho", output)],
-                          occupancy_verdicts[("nacho", output)]))
+    timed.append(("nacho_radix", "sparse_y", "standard", launch,
+                  runtimes[("nacho_radix", "sparse_y")], verdicts[("nacho_radix", "sparse_y")]))
+    for key in occupancy_runtimes:
+        timed.append((*key, "occupancy", occupancy[key], occupancy_runtimes[key],
+                      occupancy_verdicts[key]))
     rows = [
         {
             "implementation": implementation,
@@ -340,12 +378,13 @@ def _run(name, launch, occupancy=None):
 
 
 def occupancy_launches():
-    """The occupancy-guided (num_blocks, threads_per_block) of nacho's dense-y and
-    sparse-y kernels on this device, from the CUDA occupancy API. They depend only on
-    the kernels and the device, not on the matrix."""
+    """The occupancy-guided (num_blocks, threads_per_block) of each product in
+    OCCUPANCY_PRODUCTS on this device, each queried from its own kernel's CUDA occupancy
+    recommendation. They depend only on the kernels and the device, not on the matrix."""
     return {
-        "dense_y": nacho.gpu_spmv_sparse_x_dense_y_f32_launch_config(),
-        "sparse_y": nacho.gpu_spmv_sparse_x_sparse_y_f32_launch_config(),
+        ("nacho", "dense_y"): nacho.gpu_spmv_sparse_x_dense_y_f32_launch_config(),
+        ("nacho", "sparse_y"): nacho.gpu_spmv_sparse_x_sparse_y_f32_launch_config(),
+        ("nacho_radix", "sparse_y"): nacho.gpu_spmv_sparse_x_sparse_y_radix_f32_launch_config(),
     }
 
 
@@ -353,27 +392,95 @@ OCCUPANCY_CSV_FIELDS = ["index", "matrix", "nnz", "implementation", "output",
                         "launch_mode", "num_blocks", "threads_per_block", "latency_ms",
                         "correct"]
 
+# Series styles shared by the two sparse-y figures (Okabe-Ito colors), all filled circles.
+SPARSE_Y_STYLES = {
+    "Nacho": {"color": "#0072B2", "marker": "o"},
+    "cuSPARSE": {"color": "#009E73", "marker": "o"},
+    "Nacho (radix)": {"color": "#D55E00", "marker": "o"},
+    "Nacho (occupancy)": {"color": "#56B4E9", "marker": "o"},
+    "Nacho (radix + occupancy)": {"color": "#CC79A7", "marker": "o"},
+}
+# Rows keyed (implementation, output, mode): standard ESC is the speedup baseline.
+SPARSE_Y_ESC = ("nacho", "sparse_y", "standard")
+SPARSE_Y_RUNTIME = {
+    "Nacho": SPARSE_Y_ESC,
+    "cuSPARSE": ("cusparse", "sparse_y", "library"),
+    "Nacho (radix)": ("nacho_radix", "sparse_y", "standard"),
+}
+SPARSE_Y_OVER_ESC = {
+    "Nacho (occupancy)": ("nacho", "sparse_y", "occupancy"),
+    "Nacho (radix)": ("nacho_radix", "sparse_y", "standard"),
+    "Nacho (radix + occupancy)": ("nacho_radix", "sparse_y", "occupancy"),
+}
+
+
+def plot_sparse_y(start, end, indices, contributions, rows):
+    """The two sparse-y figures, against the number of ESC contributions sorted:
+
+    - spmv_sparse_x_sparse_y_gpu_<start>-<end>: runtimes of nacho (segmented ESC),
+      cuSPARSE and nacho with the device-wide radix sort, each at its default launch.
+    - spmv_sparse_x_sparse_y_speedup_gpu_<start>-<end>: standard ESC's latency over each
+      of the other nacho configurations'. The occupancy series are only there when rows
+      have them (a --occupancy run).
+
+    rows has, per matrix (in the order of indices and contributions), {(implementation,
+    output, mode): {"latency_ms", "correct"}}. Matrices with no contribution count, or
+    none to sort, have no place on the log axis; they are left out and counted."""
+    keep = [k for k, c in enumerate(contributions) if c is not None and c > 0]
+    print(f"sparse-y figures: {len(contributions) - len(keep)} of {len(contributions)} "
+          "matrices left out (no contribution count, or no contributions)")
+    if not keep:
+        return
+    x = [contributions[k] for k in keep]
+    ids = [indices[k] for k in keep]
+
+    def measured(key):
+        return ([rows[k][key]["latency_ms"] for k in keep],
+                [bool(rows[k][key]["correct"]) for k in keep])
+
+    plot_runtime(f"spmv_sparse_x_sparse_y_gpu_{start}-{end}", x, "ESC contributions sorted",
+                 {label: measured(key) for label, key in SPARSE_Y_RUNTIME.items()},
+                 SPARSE_Y_STYLES, point_ids=ids)
+
+    over_esc = {}
+    for label, key in SPARSE_Y_OVER_ESC.items():
+        if any(key not in rows[k] for k in keep):
+            continue  # e.g. no occupancy runs without --occupancy
+        speedups, correct = [], []
+        for k in keep:
+            base, other = rows[k][SPARSE_Y_ESC], rows[k][key]
+            known = base["latency_ms"] is not None and other["latency_ms"] is not None
+            speedups.append(base["latency_ms"] / other["latency_ms"] if known else None)
+            correct.append(bool(base["correct"] and other["correct"]))
+        over_esc[label] = (speedups, correct)
+    plot_speedup(f"spmv_sparse_x_sparse_y_speedup_gpu_{start}-{end}", x,
+                 "ESC contributions sorted", "Speedup over ESC", over_esc, point_ids=ids,
+                 styles=SPARSE_Y_STYLES)
+
 
 def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
     """Nacho vs cuSPARSE, with dense and sparse y, on a sweep of sparse
     matrices. Returns the indices of the products that failed.
 
-    With occupancy, nacho is also run at its occupancy-guided launch configurations,
-    which adds a speedup figure per output and a CSV of one row per matrix,
-    implementation, output and launch mode (see the module docstring)."""
+    With occupancy, nacho's ESC and device-wide radix kernels are also run at their
+    occupancy-guided launch configurations, which adds the occupancy figures and a CSV of
+    one row per matrix, implementation, output and launch mode (see the module
+    docstring)."""
 
     launch = launch_args("cuda")
     occupancy_launch = occupancy_launches() if occupancy else None
     if occupancy_launch is not None:
         print("standard launch: %dx%d" % tuple(launch))
-        for output, config_ in occupancy_launch.items():
-            print(f"nacho {output} occupancy launch: %dx%d" % tuple(config_))
+        for (implementation, output), config_ in occupancy_launch.items():
+            print(f"{implementation} {output} occupancy launch: %dx%d" % tuple(config_))
 
     df = matrix_list()
     if end is None:
         end = len(df)
 
     rows, failed, failed_occ = [], [], []
+    # Per matrix, {(implementation, output, mode): row}, for the device-wide radix comparison.
+    product_rows = []
     # Per matrix with --occupancy: (index, name, nnz, {(implementation, output, mode):
     # row}), so the default and occupancy timings of the same matrix are compared
     # directly.
@@ -386,7 +493,7 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
         by_key = {(row["implementation"], row["output"], row["launch_mode"]): row
                   for row in occupancy_rows}
         occupancy_matrices.append((index, name, nnz, by_key))
-        if not all(by_key[("nacho", output, "occupancy")]["correct"] for output in OUTPUTS):
+        if not all(by_key[(*key, "occupancy")]["correct"] for key in OCCUPANCY_PRODUCTS):
             print(f"  OCCUPANCY FAILED at {index}")
             failed_occ.append(index)
         occupancy_csv.write(index, name, nnz, occupancy_rows)
@@ -397,8 +504,9 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
         for output in OUTPUTS:
             modes += [("nacho", output, "standard", launch),
                       ("cusparse", output, "library", (None, None))]
-            if occupancy:
-                modes.append(("nacho", output, "occupancy", occupancy_launch[output]))
+        modes.append(("nacho_radix", "sparse_y", "standard", launch))
+        if occupancy:
+            modes += [(*key, "occupancy", occupancy_launch[key]) for key in OCCUPANCY_PRODUCTS]
         return [{"implementation": implementation, "output": output, "launch_mode": mode,
                  "num_blocks": blocks, "threads_per_block": threads,
                  "latency_ms": None, "correct": False}
@@ -431,9 +539,7 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
                     "contributions": None,
                     "nnz_y": None,
                 }
-                runtimes = {
-                    (name_, output): None for name_ in IMPLEMENTATIONS for output in OUTPUTS
-                }
+                runtimes = {key: None for key in PRODUCTS}
                 correct = False
                 occupancy_rows = incomplete_rows()
             rows.append(
@@ -450,6 +556,8 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
             if not correct:
                 print(f"  FAILED at {i}")
                 failed.append(i)
+            product_rows.append({(row["implementation"], row["output"], row["launch_mode"]): row
+                                 for row in occupancy_rows})
             if occupancy:
                 record_occupancy(i, name, stats["nnz_A"], occupancy_rows)
 
@@ -471,14 +579,16 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
             results.to_csv(
                 config.RESULTS_DIR / f"spmv_sparse_x_gpu_{start}-{end}.csv", index=False
             )
-            for output in OUTPUTS:
-                plot_scatter(
-                    f"spmv_sparse_x_{output}_gpu_{start}-{end}",
-                    list(results["nnz_A"]),
-                    "nnz(A)",
-                    nacho=column("nacho", output),
-                    cusparse=column("cusparse", output),
-                )
+            plot_scatter(
+                f"spmv_sparse_x_dense_y_gpu_{start}-{end}",
+                list(results["nnz_A"]),
+                "nnz(A)",
+                nacho=column("nacho", "dense_y"),
+                cusparse=column("cusparse", "dense_y"),
+            )
+            plot_sparse_y(start, end, list(results["index"]),
+                          [None if pd.isna(c) else c for c in results["contributions"]],
+                          product_rows)
 
         for output in OUTPUTS:
             both = [
@@ -494,13 +604,64 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
                 failed,
             )
 
+        # Sparse-y ESC: segmented sort over device-wide radix sort, per matrix, against the
+        # number of contributions sorted. A matrix with no contributions sorts nothing
+        # either way: it has no speedup, is counted as such rather than as missing, and is
+        # left out of the figure (it has no place on the log axis).
+        radix_key = ("nacho_radix", "sparse_y", "standard")
+        segmented_key = ("nacho", "sparse_y", "standard")
+        contributions = [None if pd.isna(c) else c for c in results["contributions"]]
+        no_contributions = [c == 0 for c in contributions]
+        radix_speedups, radix_correct = [], []
+        for rows_, none_sorted in zip(product_rows, no_contributions):
+            segmented, radix = rows_[segmented_key], rows_[radix_key]
+            known = (segmented["latency_ms"] is not None and radix["latency_ms"] is not None
+                     and not none_sorted)
+            radix_speedups.append(segmented["latency_ms"] / radix["latency_ms"] if known else None)
+            radix_correct.append(bool(segmented["correct"] and radix["correct"]))
+        indices = list(results["index"])
+        ids = [f"{index} {name}" for index, name in zip(indices, results["matrix"])]
+        tag = f"gpu spmv_sparse_x sparse-y device-wide radix {start}-{end}"
+        label = "segmented sort / device-wide radix sort"
+        summarize_speedups(tag, label, radix_speedups, radix_correct, ids,
+                           heading="RADIX SPEEDUP", skipped=no_contributions,
+                           skipped_label="no contributions")
+        summarize_crossover(tag, label, contributions, "contributions", radix_speedups,
+                            radix_correct)
+
+        # Device-wide radix sort against cuSPARSE and against the segmented sort, over the
+        # matrices where both completed and both are correct; the rest are counted.
+        for baseline_key, baseline_label in (
+            (("cusparse", "sparse_y", "library"), "cuSPARSE"),
+            (segmented_key, "Nacho segmented sort"),
+        ):
+            pairs, incomplete, incorrect = [], 0, []
+            for index, rows_ in zip(indices, product_rows):
+                radix, baseline = rows_[radix_key], rows_[baseline_key]
+                if radix["latency_ms"] is None or baseline["latency_ms"] is None:
+                    incomplete += 1
+                elif not (radix["correct"] and baseline["correct"]):
+                    incorrect.append(index)
+                else:
+                    pairs.append((radix["latency_ms"], baseline["latency_ms"]))
+            print(f"\n  device-wide radix vs {baseline_label}: {len(pairs)} matrices compared; "
+                  f"excluded {incomplete} incomplete and {len(incorrect)} incorrect")
+            summarize(
+                tag,
+                [r for r, _ in pairs],
+                baseline_label,
+                [b for _, b in pairs],
+                incorrect,
+                nacho_label="Radix",
+            )
+
         print(
             "  incomplete: "
             + ", ".join(
-                f"{name} {output.replace('_', '-')} "
+                f"{'nacho device-wide radix' if name == 'nacho_radix' else name} "
+                f"{output.replace('_', '-')} "
                 f"{sum(t is None for t in column(name, output))}"
-                for name in IMPLEMENTATIONS
-                for output in OUTPUTS
+                for name, output in PRODUCTS
             )
             + f", of {len(results)} products"
         )
@@ -509,54 +670,90 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
         with summary_file(f"spmv_sparse_x_gpu_{start}-{end}_occupancy_summary.txt",
                           save=save_and_plot):
             _report_occupancy(start, end, save_and_plot, failed_occ, launch, occupancy_launch,
-                              occupancy_matrices)
+                              occupancy_matrices,
+                              [None if pd.isna(c) else c for c in results["contributions"]])
 
     return failed
 
 
+def _speedups_over(matrices, baseline, key):
+    """(speedups, correct), one entry per matrix: the baseline row's latency over key's
+    (rows are keyed (implementation, output, mode)), None if either is missing, and
+    whether both results were correct."""
+    speedups, correct = [], []
+    for _, _, _, rows in matrices:
+        base, other = rows[baseline], rows[key]
+        known = base["latency_ms"] is not None and other["latency_ms"] is not None
+        speedups.append(base["latency_ms"] / other["latency_ms"] if known else None)
+        correct.append(bool(base["correct"] and other["correct"]))
+    return speedups, correct
+
+
 def _report_occupancy(start, end, save_and_plot, failed_occ, launch, occupancy_launch,
-                      occupancy_matrices):
-    """The occupancy experiment's speedup figures and its summaries."""
+                      occupancy_matrices, contributions):
+    """The occupancy experiment's figures and summaries. contributions has each matrix's
+    number of ESC contributions, in the order of occupancy_matrices."""
     tag = f"gpu spmv_sparse_x occupancy {start}-{end}"
     standard = "%dx%d" % tuple(launch)
-    print(f"\nOccupancy experiment: standard {standard}, "
-          "nacho dense-y occupancy %dx%d, " % tuple(occupancy_launch["dense_y"]) +
-          "nacho sparse-y occupancy %dx%d" % tuple(occupancy_launch["sparse_y"]))
-
-    if save_and_plot:
-        for output in OUTPUTS:
-            plot_speedup(
-                f"spmv_sparse_x_{output}_occupancy_speedup_gpu_{start}-{end}",
-                [nnz for _, _, nnz, _ in occupancy_matrices],
-                "nnz(A)",
-                "Speedup over default launch",  # T_default / T_occupancy
-                {"Nacho (occupancy)": occupancy_speedups(occupancy_matrices, ("nacho", output))},
-                point_ids=[index for index, _, _, _ in occupancy_matrices],
-                styles=OCCUPANCY_SPEEDUP_STYLES,
-            )
-
-    # Occupancy speedup, default over occupancy latency, paired by matrix.
+    names = {("nacho", "dense_y"): "nacho dense-y", ("nacho", "sparse_y"): "nacho sparse-y",
+             ("nacho_radix", "sparse_y"): "nacho device-wide radix sparse-y"}
+    print(f"\nOccupancy experiment: standard {standard}, " + ", ".join(
+        f"{names[key]} occupancy %dx%d" % tuple(occupancy_launch[key])
+        for key in OCCUPANCY_PRODUCTS))
     ids = [f"{index} {name}" for index, name, _, _ in occupancy_matrices]
-    for output in OUTPUTS:
-        speedups, correct = occupancy_speedups(occupancy_matrices, ("nacho", output))
-        summarize_speedups(tag, f"Nacho {output.replace('_', '-')} {standard} / occupancy",
-                           speedups, correct, ids)
+    point_ids = [index for index, _, _, _ in occupancy_matrices]
 
-    # Nacho at its occupancy configuration against cuSPARSE, per output.
-    for output in OUTPUTS:
-        both = [(by_key[("nacho", output, "occupancy")]["latency_ms"],
-                 by_key[("cusparse", output, "library")]["latency_ms"])
+    # Sparse y: the four nacho configurations against the number of ESC contributions,
+    # with standard ESC (segmented sort, default launch) as the speedup baseline. A
+    # matrix with no contributions has no place on the log axis and is counted instead.
+    esc = ("nacho", "sparse_y", "standard")
+    configurations = {
+        "Nacho occupancy": ("nacho", "sparse_y", "occupancy"),
+        "Nacho device-wide radix": ("nacho_radix", "sparse_y", "standard"),
+        "Nacho device-wide radix occupancy": ("nacho_radix", "sparse_y", "occupancy"),
+    }
+    no_contributions = [c == 0 for c in contributions]
+    over_esc = {label: _speedups_over(occupancy_matrices, esc, key)
+                for label, key in configurations.items()}
+    # The sparse-y figures (including the occupancy speedups over ESC) are drawn by
+    # plot_sparse_y with the standard ones; dense y has its occupancy speedup here.
+    if save_and_plot:
+        plot_speedup(
+            f"spmv_sparse_x_dense_y_occupancy_speedup_gpu_{start}-{end}",
+            [nnz for _, _, nnz, _ in occupancy_matrices],
+            "nnz(A)",
+            "Speedup over default launch",  # T_default / T_occupancy
+            {"Nacho (occupancy)": occupancy_speedups(occupancy_matrices, ("nacho", "dense_y"))},
+            point_ids=point_ids,
+            styles=OCCUPANCY_SPEEDUP_STYLES,
+        )
+
+    # Occupancy speedup of each product, default over occupancy latency, paired by matrix.
+    for key in OCCUPANCY_PRODUCTS:
+        speedups, correct = occupancy_speedups(occupancy_matrices, key)
+        summarize_speedups(tag, f"{names[key]} {standard} / occupancy", speedups, correct, ids)
+
+    # Sparse y: each configuration's speedup over standard ESC, as in the figure.
+    for label, (speedups, correct) in over_esc.items():
+        summarize_speedups(tag, f"ESC {standard} / {label}", speedups, correct, ids,
+                           heading="SPARSE-Y SPEEDUP OVER ESC", skipped=no_contributions,
+                           skipped_label="no contributions")
+
+    # Each product at its occupancy configuration against cuSPARSE.
+    for key in OCCUPANCY_PRODUCTS:
+        both = [(by_key[(*key, "occupancy")]["latency_ms"],
+                 by_key[("cusparse", key[1], "library")]["latency_ms"])
                 for _, _, _, by_key in occupancy_matrices]
         both = [(n, b) for n, b in both if n is not None and b is not None]
-        summarize(f"{tag} {output.replace('_', '-')}", [n for n, _ in both], "cuSPARSE",
+        summarize(f"{tag} {names[key]}", [n for n, _ in both], "cuSPARSE",
                   [b for _, b in both], failed_occ, nacho_label="Nacho Occ")
 
     print(
         "  incomplete: "
         + ", ".join(
-            f"nacho {output.replace('_', '-')} occupancy "
-            f"{sum(by_key[('nacho', output, 'occupancy')]['latency_ms'] is None for _, _, _, by_key in occupancy_matrices)}"
-            for output in OUTPUTS
+            f"{names[key]} occupancy "
+            f"{sum(by_key[(*key, 'occupancy')]['latency_ms'] is None for _, _, _, by_key in occupancy_matrices)}"
+            for key in OCCUPANCY_PRODUCTS
         )
         + f", of {len(occupancy_matrices)} products"
     )
@@ -565,9 +762,10 @@ def _report_occupancy(start, end, save_and_plot, failed_occ, launch, occupancy_l
 def main():
     def add_arguments(parser):
         add_occupancy_argument(
-            parser, "nacho",
-            "spmv_sparse_x_occupancy_gpu_<start>-<end>.csv and "
-            "spmv_sparse_x_<output>_occupancy_speedup_gpu_<start>-<end>.{npz,pdf,eps}")
+            parser, "nacho ESC and device-wide radix",
+            "spmv_sparse_x_occupancy_gpu_<start>-<end>.csv, the occupancy series of "
+            "spmv_sparse_x_sparse_y_speedup_gpu_<start>-<end> and "
+            "spmv_sparse_x_dense_y_occupancy_speedup_gpu_<start>-<end>.{npz,pdf,eps}")
 
     # end defaults to the whole matrix list: SpMSpV needs one matrix at a time.
     args = parse_sweep_args(__doc__.splitlines()[0], end_default=None, gpu_only=True,
