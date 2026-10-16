@@ -6,6 +6,7 @@ tail so a stray slow run does not dominate.
 """
 
 import argparse
+import functools
 import gc
 import time
 
@@ -15,11 +16,26 @@ import torch
 import config
 
 
+@functools.lru_cache(maxsize=None)
+def _l2_flush_bytes(device):
+    """Bytes to write to flush device's L2: its L2 size, as CUDA reports it
+    (cudaDevAttrL2CacheSize)."""
+    l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
+    if l2_bytes <= 0:
+        raise RuntimeError(f"CUDA reports no L2 cache size for device {device}")
+    return l2_bytes
+
+
 def flush_gpu_state():
-    """Drop cached allocations and push stale data out of L2 between measurements."""
+    """Drop cached allocations and push stale data out of the current GPU's L2.
+
+    The flush writes a buffer sized from the device's own L2 (see _l2_flush_bytes), so it
+    holds on any architecture: 64 MiB on a GPU with a 64 MiB L2, for example. Called
+    between matrices, never between the timed calls of one measurement."""
     gc.collect()
     torch.cuda.empty_cache()
-    torch.empty(int(40 * (1024 ** 2)), dtype=torch.int8, device="cuda").zero_()
+    device = torch.cuda.current_device()
+    torch.empty(_l2_flush_bytes(device), dtype=torch.int8, device=device).zero_()
     torch.cuda.synchronize()
 
 
