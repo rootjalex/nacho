@@ -24,18 +24,28 @@ chunks. A matrix that still does not fit is recorded as incomplete.
 
     python benchmarks/spmv_dense_x.py                         # every usable matrix
     python benchmarks/spmv_dense_x.py --start 0 --end 1300    # the first 1,300
-"""
+    python benchmarks/spmv_dense_x.py --occupancy             # compare launch configurations
 
+With --occupancy, benchmark Nacho and LBS using both default and
+CUDA occupancy-guided launch configurations.
+
+Plots (runtime and speedup vs. nnz(A)):
+    spmv_dense_x<start>-<end>                    # Nacho, cuSPARSE, LBS
+    spmv_dense_x_occupancy_speedup<start>-<end>  # default / occupancy (Nacho, LBS)
+
+Results are also saved as CSV and NPZ files.
+"""
 import torch
 
 import nacho
 
 import config
-from common.compare import summarize
+from common.compare import summarize, summarize_speedups
 from common.parser import load_csc, matrix_list
-from common.plotter import plot_scatter
+from common.plotter import OCCUPANCY_SPEEDUP_STYLES, plot_scatter, plot_speedup
 from common.timing import flush_gpu_state, gpu_time, launch_args, parse_sweep_args
 from common.csr import as_nacho_csr, to_baseline_csr
+from common.occupancy import OccupancyCSV, add_occupancy_argument, occupancy_speedups
 
 # Products whose intermediate does not fit on the device. They are listed rather than
 # detected because a product that runs out cannot release what it already allocated, so
@@ -107,9 +117,13 @@ def _time_product(label, run):
         return None, None
 
 
-def _measure_pair(A_csr_t, x_torch, launch):
+def _measure_pair(A_csr_t, x_torch, launch, occupancy=None):
     """Time nacho, cuSPARSE and LBS on one product and check each against the
-    reference."""
+    reference. With occupancy ({"nacho": launch, "lbs": launch}), also time nacho and LBS
+    at those occupancy-guided launch configurations.
+
+    Returns (nacho_ms, cusparse_ms, lbs_ms, correct, rows): correct covers the standard
+    three, and rows has one entry per implementation and launch mode timed."""
 
     # ------------------------------------------------------------------
     # Matrix/vector representations for Nacho and cuSPARSE
@@ -161,17 +175,36 @@ def _measure_pair(A_csr_t, x_torch, launch):
     )
 
     # ------------------------------------------------------------------
+    # Occupancy-guided launch configurations
+    # ------------------------------------------------------------------
+
+    result_nacho_occ = result_lbs_occ = nacho_occ_ms = lbs_occ_ms = None
+    if occupancy is not None:
+        result_nacho_occ, nacho_occ_ms = _time_product(
+            "nacho occ",
+            lambda: nacho.gpu_spmv_dense_x_f32(A_nacho, x_nacho, *occupancy["nacho"]),
+        )
+        if result_nacho_occ is not None:
+            result_nacho_occ = result_nacho_occ.values
+        result_lbs_occ, lbs_occ_ms = _time_product(
+            "lbs occ",
+            lambda: nacho.gpu_spmv_dense_x_lbs_f32(A_cusparse, x_torch, *occupancy["lbs"]),
+        )
+
+    # ------------------------------------------------------------------
     # Correctness
     # ------------------------------------------------------------------
 
     reference = _reference(A_csr_t, x_torch)
     correct = True
+    verdicts = {}
 
     # Nacho vs reference
     if result_nacho is not None:
         nacho_correct = dense_correct("nacho", result_nacho, reference)
         print(f"  nacho     {nacho_ms:.4f} ms   correct={nacho_correct}")
         correct &= nacho_correct
+        verdicts["nacho"] = nacho_correct
 
     # cuSPARSE vs reference
     if result_cusparse is not None:
@@ -181,6 +214,7 @@ def _measure_pair(A_csr_t, x_torch, launch):
                 f"  cusparse  {cusparse_ms:.4f} ms   speedup={cusparse_ms/nacho_ms:.3f}x"
             )
         correct &= cusparse_correct
+        verdicts["cusparse"] = cusparse_correct
 
     # LBS vs reference
     if result_lbs is not None:
@@ -188,9 +222,45 @@ def _measure_pair(A_csr_t, x_torch, launch):
         if result_nacho is not None:
             print(f"  lbs       {lbs_ms:.4f} ms   speedup={lbs_ms/nacho_ms:.3f}x")
         correct &= lbs_correct
+        verdicts["lbs"] = lbs_correct
 
     # An implementation that did not complete has not passed.
     correct &= all(r is not None for r in (result_nacho, result_cusparse, result_lbs))
+
+    # Occupancy runs vs reference. These are reported separately and do not affect the
+    # standard run's correctness.
+    if result_nacho_occ is not None:
+        verdicts["nacho occ"] = dense_correct("nacho occ", result_nacho_occ, reference)
+        print(f"  nacho occ {nacho_occ_ms:.4f} ms   correct={verdicts['nacho occ']}   "
+              "launch=%dx%d" % tuple(occupancy["nacho"]))
+    if result_lbs_occ is not None:
+        verdicts["lbs occ"] = dense_correct("lbs occ", result_lbs_occ, reference)
+        print(f"  lbs occ   {lbs_occ_ms:.4f} ms   correct={verdicts['lbs occ']}   "
+              "launch=%dx%d" % tuple(occupancy["lbs"]))
+
+    # One row per implementation and launch mode, for the occupancy experiment's CSV.
+    timed = [
+        ("nacho", "standard", launch, nacho_ms, "nacho"),
+        ("cusparse", "library", (None, None), cusparse_ms, "cusparse"),
+        ("lbs", "standard", launch, lbs_ms, "lbs"),
+    ]
+    if occupancy is not None:
+        timed += [
+            ("nacho", "occupancy", occupancy["nacho"], nacho_occ_ms, "nacho occ"),
+            ("lbs", "occupancy", occupancy["lbs"], lbs_occ_ms, "lbs occ"),
+        ]
+    rows = [
+        {
+            "implementation": implementation,
+            "launch_mode": mode,
+            "num_blocks": blocks,
+            "threads_per_block": threads,
+            "latency_ms": ms,
+            # A product that did not complete has not passed.
+            "correct": verdicts.get(key, False),
+        }
+        for implementation, mode, (blocks, threads), ms, key in timed
+    ]
 
     del (
         A_nacho,
@@ -200,23 +270,49 @@ def _measure_pair(A_csr_t, x_torch, launch):
         result_cusparse,
         result_lbs,
         result_nacho,
+        result_nacho_occ,
+        result_lbs_occ,
     )
     # flush_gpu_state()
-    return (nacho_ms, cusparse_ms, lbs_ms, correct)
+    return (nacho_ms, cusparse_ms, lbs_ms, correct, rows)
 
 
-def _run(name, launch):
-    """(nnz, nacho_ms, cusparse_ms, lbs_ms, correct) for one matrix."""
+def _run(name, launch, occupancy=None):
+    """(nnz, nacho_ms, cusparse_ms, lbs_ms, correct, rows) for one matrix."""
     A_csr_t = load_csc(name)
     x = dense_vector(A_csr_t.shape[0], device="cuda")
-    return (A_csr_t._nnz(), *_measure_pair(A_csr_t, x, launch))
+    return (A_csr_t._nnz(), *_measure_pair(A_csr_t, x, launch, occupancy))
 
 
-def benchmark_spmv(start, end, save_and_plot=True):
+def occupancy_launches():
+    """The occupancy-guided (num_blocks, threads_per_block) of nacho and LBS on this
+    device, from the CUDA occupancy API. They depend only on the kernels and the device,
+    not on the matrix."""
+    return {
+        "nacho": nacho.gpu_spmv_dense_x_f32_launch_config(),
+        "lbs": nacho.gpu_spmv_dense_x_lbs_launch_config(),
+    }
+
+
+OCCUPANCY_CSV_FIELDS = ["index", "matrix", "nnz", "implementation", "launch_mode",
+                        "num_blocks", "threads_per_block", "latency_ms", "correct"]
+
+
+def benchmark_spmv(start, end, save_and_plot=True, occupancy=False):
     """Nacho vs cuSPARSE and LBS on a sweep of sparse matrices. Returns the indices
-    of the matrices that failed or did not complete."""
+    of the matrices that failed or did not complete.
+
+    With occupancy, nacho and LBS are also run at their occupancy-guided launch
+    configurations, which adds the speedup figure and a CSV of one row per matrix,
+    implementation and launch mode (see the module docstring)."""
 
     launch = launch_args("cuda")
+    occupancy_launch = occupancy_launches() if occupancy else None
+    if occupancy_launch is not None:
+        print("standard launch: %dx%d" % tuple(launch))
+        for implementation, config_ in occupancy_launch.items():
+            print(f"{implementation} occupancy launch: %dx%d" % tuple(config_))
+
     df = matrix_list()
     if end is None:
         end = len(df)
@@ -226,10 +322,19 @@ def benchmark_spmv(start, end, save_and_plot=True):
         nacho_runtimes,
         cusparse_runtimes,
         lbs_runtimes,
+        nacho_occ_runtimes,
+        lbs_occ_runtimes,
         failed,
-    ) = ([], [], [], [], [])
+        failed_occ,
+    ) = ([], [], [], [], [], [], [], [])
+    # Per matrix with --occupancy: (index, name, nnz, {(implementation, mode): row}), so
+    # the default and occupancy timings of the same matrix are compared directly.
+    occupancy_matrices = []
 
-    def record(nnz, nacho_ms, cusparse_ms, lbs_ms, correct, index):
+    occupancy_csv = OccupancyCSV(f"spmv_dense_x_occupancy{start}-{end}.csv",
+                                 OCCUPANCY_CSV_FIELDS, save=occupancy and save_and_plot)
+
+    def record(nnz, nacho_ms, cusparse_ms, lbs_ms, correct, index, rows, name):
         nnz_totals.append(nnz)
         nacho_runtimes.append(nacho_ms)
         cusparse_runtimes.append(cusparse_ms)
@@ -237,29 +342,58 @@ def benchmark_spmv(start, end, save_and_plot=True):
         if not correct:
             print(f"  FAILED at {index}")
             failed.append(index)
+        if not occupancy:
+            return
+        by_key = {(row["implementation"], row["launch_mode"]): row for row in rows}
+        occupancy_matrices.append((index, name, nnz, by_key))
+        nacho_occ = by_key.get(("nacho", "occupancy"), {})
+        lbs_occ = by_key.get(("lbs", "occupancy"), {})
+        nacho_occ_runtimes.append(nacho_occ.get("latency_ms"))
+        lbs_occ_runtimes.append(lbs_occ.get("latency_ms"))
+        if not (nacho_occ.get("correct") and lbs_occ.get("correct")):
+            print(f"  OCCUPANCY FAILED at {index}")
+            failed_occ.append(index)
+        occupancy_csv.write(index, name, nnz, rows)
 
-    for i in range(start, end):
-        print(f"\nIteration {i}")
-        if i in SKIP_INDICES:
-            print("  skipped, intermediate does not fit on the device")
-            continue
+    def incomplete_rows():
+        """The rows of a matrix that did not fit: every product incomplete."""
+        modes = [("nacho", "standard", launch), ("cusparse", "library", (None, None)),
+                 ("lbs", "standard", launch)]
+        if occupancy:
+            modes += [("nacho", "occupancy", occupancy_launch["nacho"]),
+                      ("lbs", "occupancy", occupancy_launch["lbs"])]
+        return [{"implementation": implementation, "launch_mode": mode,
+                 "num_blocks": blocks, "threads_per_block": threads,
+                 "latency_ms": None, "correct": False}
+                for implementation, mode, (blocks, threads) in modes]
 
-        flush_gpu_state()
+    try:
+        for i in range(start, end):
+            print(f"\nIteration {i}")
+            if i in SKIP_INDICES:
+                print("  skipped, intermediate does not fit on the device")
+                continue
 
-        name, nnz = df.iloc[i]["name"], int(df.iloc[i]["nnz"])
-        print(f"  {name}  nnz={nnz:,}")
+            flush_gpu_state()
 
-        # A matrix that does not fit is recorded as incomplete rather than ending the
-        # sweep. Everything it allocated went through torch and lives in _run's frame,
-        # so it is released once the exception is handled.
-        try:
-            nnz, nacho_ms, cusparse_ms, lbs_ms, correct = _run(name, launch)
-        except (torch.OutOfMemoryError, MemoryError) as error:
-            print(f"  did not fit: {str(error).splitlines()[0]}")
-            nacho_ms = cusparse_ms = lbs_ms = None
-            correct = False
+            name, nnz = df.iloc[i]["name"], int(df.iloc[i]["nnz"])
+            print(f"  {name}  nnz={nnz:,}")
 
-        record(nnz, nacho_ms, cusparse_ms, lbs_ms, correct, i)
+            # A matrix that does not fit is recorded as incomplete rather than ending the
+            # sweep. Everything it allocated went through torch and lives in _run's frame,
+            # so it is released once the exception is handled.
+            try:
+                nnz, nacho_ms, cusparse_ms, lbs_ms, correct, rows = _run(
+                    name, launch, occupancy_launch)
+            except (torch.OutOfMemoryError, MemoryError) as error:
+                print(f"  did not fit: {str(error).splitlines()[0]}")
+                nacho_ms = cusparse_ms = lbs_ms = None
+                correct = False
+                rows = incomplete_rows()
+
+            record(nnz, nacho_ms, cusparse_ms, lbs_ms, correct, i, rows, name)
+    finally:
+        occupancy_csv.close()
 
     # Plotting and summarizing results
     if save_and_plot:
@@ -307,12 +441,73 @@ def benchmark_spmv(start, end, save_and_plot=True):
         f"of {len(nnz_totals)} products"
     )
 
+    if occupancy:
+        _report_occupancy(start, end, save_and_plot, nnz_totals, nacho_runtimes,
+                          cusparse_runtimes, lbs_runtimes, nacho_occ_runtimes,
+                          lbs_occ_runtimes, failed_occ, launch, occupancy_launch,
+                          occupancy_matrices)
+
     return failed
 
 
+def _report_occupancy(start, end, save_and_plot, nnz_totals, nacho_runtimes,
+                      cusparse_runtimes, lbs_runtimes, nacho_occ_runtimes,
+                      lbs_occ_runtimes, failed_occ, launch, occupancy_launch,
+                      occupancy_matrices):
+    """The occupancy experiment's speedup figure and its summaries."""
+    tag = f"gpu spmv occupancy {start}-{end}"
+    standard = "%dx%d" % tuple(launch)
+    print(f"\nOccupancy experiment: standard {standard}, "
+          "nacho occupancy %dx%d, " % tuple(occupancy_launch["nacho"]) +
+          "LBS occupancy %dx%d" % tuple(occupancy_launch["lbs"]))
+
+    if save_and_plot:
+        plot_speedup(
+            f"spmv_dense_x_occupancy_speedup{start}-{end}",
+            [nnz for _, _, nnz, _ in occupancy_matrices],
+            "nnz(A)",
+            "Speedup over default launch",  # T_default / T_occupancy
+            {"Nacho (occupancy)": occupancy_speedups(occupancy_matrices, ("nacho",)),
+             "LBS (occupancy)": occupancy_speedups(occupancy_matrices, ("lbs",))},
+            point_ids=[index for index, _, _, _ in occupancy_matrices],
+            styles=OCCUPANCY_SPEEDUP_STYLES,
+        )
+
+    # Occupancy speedup, default over occupancy latency, paired by matrix.
+    ids = [f"{index} {name}" for index, name, _, _ in occupancy_matrices]
+    for implementation, label in (("nacho", "Nacho"), ("lbs", "LBS")):
+        speedups, correct = occupancy_speedups(occupancy_matrices, (implementation,))
+        summarize_speedups(tag, f"{label} {standard} / occupancy", speedups, correct, ids)
+
+    # (label, its runtimes, baseline label, baseline runtimes): the first is timed
+    # against the second.
+    comparisons = [
+        ("Nacho Occ", nacho_occ_runtimes, "cuSPARSE", cusparse_runtimes),
+        ("Nacho Occ", nacho_occ_runtimes, "LBS Occ", lbs_occ_runtimes),
+    ]
+    for label, runtimes, baseline_label, baseline in comparisons:
+        both = [(n, b) for n, b in zip(runtimes, baseline) if n is not None and b is not None]
+        summarize(tag, [n for n, _ in both], baseline_label, [b for _, b in both],
+                  failed_occ, nacho_label=label)
+
+    print(
+        f"  incomplete: nacho occupancy {sum(t is None for t in nacho_occ_runtimes)}, "
+        f"LBS occupancy {sum(t is None for t in lbs_occ_runtimes)}, "
+        f"of {len(nnz_totals)} products"
+    )
+
+
 def main():
-    args = parse_sweep_args(__doc__.splitlines()[0], end_default=None, gpu_only=True)
-    benchmark_spmv(args.start, args.end, save_and_plot=not args.no_plot)
+    def add_arguments(parser):
+        add_occupancy_argument(
+            parser, "nacho and LBS",
+            "spmv_dense_x_occupancy<start>-<end>.csv and "
+            "spmv_dense_x_occupancy_speedup<start>-<end>.{npz,pdf,eps}")
+
+    args = parse_sweep_args(__doc__.splitlines()[0], end_default=None, gpu_only=True,
+                            add_arguments=add_arguments)
+    benchmark_spmv(args.start, args.end, save_and_plot=not args.no_plot,
+                   occupancy=args.occupancy)
 
 
 if __name__ == "__main__":
