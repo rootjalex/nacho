@@ -83,12 +83,13 @@ def launch_args(device):
     return (config.NUM_BLOCKS, config.THREADS_PER_BLOCK) if device == "cuda" else ()
 
 
-def parse_sweep_args(description, end_default=1600, gpu_only=False):
+def parse_sweep_args(description, end_default=1600, gpu_only=False, add_arguments=None):
     """The argument set every matrix-pair sweep takes.
 
     end_default varies per benchmark: the reductions run out of memory well before the end
     of the matrix list, so they stop earlier. gpu_only drops the device choice for kernels
-    generated only for CUDA.
+    generated only for CUDA. add_arguments, if given, is called with the parser to add a
+    benchmark's own flags.
     """
     parser = argparse.ArgumentParser(description=description)
     if not gpu_only:
@@ -101,6 +102,8 @@ def parse_sweep_args(description, end_default=1600, gpu_only=False):
                              f"(default: {end_default})")
     parser.add_argument("--no-plot", action="store_true",
                         help="print results without writing figures or .npz files")
+    if add_arguments is not None:
+        add_arguments(parser)
     args = parser.parse_args()
     if gpu_only:
         args.device = "cuda"

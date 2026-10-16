@@ -103,10 +103,60 @@ def plot(nnz, manual, cusparse, pytorch, name):
     plt.close()
 
 
-def _legend_above(handles, labels):
-    """The legend in a band above the axes, so it never covers data."""
+def _legend_above(handles, labels, ncol=None, markerscale=5, fontsize=None, compact=False):
+    """The legend in a band above the axes, so it never covers data. By default as many
+    columns (up to three) as the longest label leaves room for in the figure's width."""
+    if ncol is None:
+        longest = max(len(label) for label in labels)
+        ncol = 3 if longest <= 16 else 2 if longest <= 24 else 1
+    extra = {"fontsize": fontsize} if fontsize else {}
+    if compact:  # short handles, so long labels fit their column
+        extra.update(handlelength=0.8, handletextpad=0.4, columnspacing=0.8)
     plt.legend(handles, labels, loc="lower left", bbox_to_anchor=(0, 1.02, 1, 0),
-               mode="expand", ncol=3, borderaxespad=0, markerscale=5)
+               mode="expand", ncol=ncol, borderaxespad=0, markerscale=markerscale, **extra)
+
+
+def _draw_styled_series(filename, x, series, styles):
+    """Draws each series of `series` (name -> (values, correct), one entry per point of x;
+    None for a missing value) with its style from `styles` (name -> {"color", "marker",
+    "filled"}): correct points as that marker, filled or as an outline, and incorrect
+    ones as crosses in the same color. Returns (legend handles, labels, drawn values).
+    Missing points are counted in the label and printed rather than dropped silently."""
+    handles, labels, drawn = [], [], []
+    any_incorrect = False
+    for name, (data, correct) in series.items():
+        if len(data) != len(x) or len(correct) != len(x):
+            raise ValueError(f"x has {len(x)} points but the {name} series has "
+                             f"{len(data)} values and {len(correct)} flags")
+        style = styles[name]
+        color, marker, filled = style["color"], style["marker"], style.get("filled", True)
+        values = np.array([np.nan if v is None else v for v in data], dtype=float)
+        ok = np.array(correct, dtype=bool)
+        present = ~np.isnan(values)
+        if filled:
+            plt.scatter(x[present & ok], values[present & ok], color=color, marker=marker,
+                        s=4, linewidths=0, alpha=0.8, zorder=2)
+        else:  # outlines, drawn over the filled series so overlapping points stay visible
+            plt.scatter(x[present & ok], values[present & ok], facecolors="none",
+                        edgecolors=color, marker=marker, s=8, linewidths=0.5, alpha=0.9,
+                        zorder=3)
+        if np.any(present & ~ok):
+            any_incorrect = True
+            plt.scatter(x[present & ~ok], values[present & ~ok], color=color, marker="x",
+                        s=6, linewidths=0.5, zorder=4)
+        handles.append(plt.Line2D([], [], linestyle="none", marker=marker, markersize=3.5,
+                                  color=color, markerfacecolor=color if filled else "none",
+                                  markeredgewidth=0 if filled else 0.6))
+        missing = int(np.sum(~present))
+        labels.append(name if missing == 0 else f"{name} ({missing} missing)")
+        drawn.append(values[present])
+        print(f"{filename}: {name}: {int(np.sum(present))} plotted, "
+              f"{int(np.sum(present & ~ok))} of them incorrect, {missing} missing")
+    if any_incorrect:
+        handles.append(plt.Line2D([], [], color="black", marker="x", linestyle="none",
+                                  markersize=3, markeredgewidth=0.5))
+        labels.append("incorrect")
+    return handles, labels, np.concatenate(drawn) if drawn else np.array([])
 
 
 def plot_scatter(filename, x_data, x_label, nacho, cusparse=None, pytorch=None, taco=None,
@@ -169,6 +219,103 @@ def plot_scatter(filename, x_data, x_label, nacho, cusparse=None, pytorch=None, 
     compute_stats("TACO", taco, nacho)
     compute_stats("Nacho Unfused", unfused, nacho)
     compute_stats("LBS", lbs, nacho)
+
+
+# Speedup-axis ticks, powers of two; the axis always spans at least 0.5x-2x, so 0.5x,
+# 1x and 2x are always shown.
+SPEEDUP_TICKS = [1 / 16, 1 / 8, 0.25, 0.5, 1, 2, 4, 8, 16]
+
+
+# Styles of the occupancy speedup plots (T_default / T_occupancy), shared by the benchmarks
+# that draw one.
+OCCUPANCY_SPEEDUP_STYLES = {
+    "Nacho (occupancy)": {"color": "#56B4E9", "marker": "o"},
+    "LBS (occupancy)": {"color": "#E69F00", "marker": "o"},
+}
+
+
+def plot_speedup(filename, x_data, x_label, y_label, series, point_ids=None, save=True,
+                 styles=None):
+    """Per-point speedup against x_data: log x-axis, log y-axis, a reference line at 1x.
+
+    series maps a SERIES_COLORS name to (speedups, correct), one entry per point of x_data:
+    the speedup, or None where either measurement is missing, and whether both
+    measurements behind it were correct. Missing points cannot be drawn, so each series'
+    count of them goes in its legend label and is printed. Points behind an incorrect
+    measurement are drawn as crosses rather than dropped. point_ids (e.g. matrix indices)
+    are written to the .npz alongside the values. styles, if given, maps each series name
+    to {"color", "marker", "filled"} (see _draw_styled_series) in place of SERIES_COLORS
+    and the default small dots.
+    """
+    if save:
+        arrays = {"x": np.array(x_data)}
+        if point_ids is not None:
+            arrays["point_ids"] = np.array(point_ids)
+        for name, (speedups, correct) in series.items():
+            key = name.lower().replace(" ", "_")
+            arrays[key] = np.array([np.nan if v is None else v for v in speedups], dtype=float)
+            arrays[key + "_correct"] = np.array(correct, dtype=bool)
+        np.savez(_results_path(filename, ".npz"), **arrays)
+
+    plt.figure(figsize=(3.33, 1.15))
+    plt.axhline(1.0, color="black", linewidth=0.6, zorder=1)
+    x = np.array(x_data, dtype=float)
+    handles, labels = [], []
+    drawn = []
+    any_incorrect = False
+    if styles is not None:
+        handles, labels, drawn = _draw_styled_series(filename, x, series, styles)
+        drawn = [drawn]
+        series = {}
+    for name, (speedups, correct) in series.items():
+        if len(speedups) != len(x) or len(correct) != len(x):
+            raise ValueError(f"x_data has {len(x)} points but the {name} series has "
+                             f"{len(speedups)} speedups and {len(correct)} flags")
+        values = np.array([np.nan if v is None else v for v in speedups], dtype=float)
+        ok = np.array(correct, dtype=bool)
+        present = ~np.isnan(values)
+        missing = int(np.sum(~present))
+        color = SERIES_COLORS[name]
+        handles.append(plt.scatter(x[present & ok], values[present & ok], color=color,
+                                   marker=".", s=2, alpha=0.7))
+        if np.any(present & ~ok):
+            any_incorrect = True
+            plt.scatter(x[present & ~ok], values[present & ~ok], color=color, marker="x",
+                        s=6, linewidths=0.5)
+        labels.append(name if missing == 0 else f"{name} ({missing} missing)")
+        drawn.append(values[present])
+        print(f"{filename}: {name}: {int(np.sum(present))} plotted, "
+              f"{int(np.sum(present & ~ok))} of them incorrect, {missing} missing")
+    if any_incorrect:
+        handles.append(plt.Line2D([], [], color="black", marker="x", linestyle="none",
+                                  markersize=0.6, markeredgewidth=0.5))
+        labels.append("incorrect")
+
+    plt.xscale("log")
+    plt.yscale("log", base=2)
+    drawn = np.concatenate(drawn) if drawn else np.array([])
+    drawn = drawn[drawn > 0]
+    plt.ylim(min(0.5, drawn.min() / 1.1) if drawn.size else 0.5,
+             max(2.0, drawn.max() * 1.1) if drawn.size else 2.0)
+    axes = plt.gca()
+    axes.xaxis.set_major_locator(ticker.LogLocator(base=10.0))
+    axes.xaxis.set_major_formatter(ticker.LogFormatterMathtext(base=10.0))
+    axes.xaxis.set_minor_locator(ticker.NullLocator())
+    # Ratios on a log axis, so 2x faster and 2x slower sit equally far from 1x.
+    axes.yaxis.set_major_locator(ticker.FixedLocator(SPEEDUP_TICKS))
+    axes.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:g}$\\times$"))
+    axes.yaxis.set_minor_locator(ticker.NullLocator())
+
+    plt.xlabel(x_label)
+    plt.ylabel(y_label)
+    if styles is not None:
+        _legend_above(handles, labels, ncol=2, markerscale=1.5, fontsize=7, compact=True)
+    else:
+        _legend_above(handles, labels)
+    plt.grid(True)
+
+    _save_figure(filename, bbox_inches="tight", pad_inches=.02)
+    plt.close()
 
 
 def plot_heatmap(filename, data, exponents, x_label, y_label):

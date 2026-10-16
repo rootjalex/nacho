@@ -188,8 +188,10 @@ def prune_zeros(sparse):
                                    coo.size()).coalesce()
 
 
-def summarize(tag, nacho_runtimes, baseline_label, baseline_runtimes, failed):
-    """Print runtime distributions and the speedup of nacho over one baseline."""
+def summarize(tag, nacho_runtimes, baseline_label, baseline_runtimes, failed,
+              nacho_label="Nacho"):
+    """Print runtime distributions and the speedup of nacho (or whatever nacho_label
+    names) over one baseline."""
     if not nacho_runtimes:
         print("No results to summarise.")
         return
@@ -205,7 +207,7 @@ def summarize(tag, nacho_runtimes, baseline_label, baseline_runtimes, failed):
     print(f"  BENCHMARK SUMMARY  [{tag}]  ({len(nacho)} matrix pairs)")
     print(rule)
     print("\n  Runtimes (ms):")
-    print(f"    Nacho:    mean={nacho.mean():.4f}  median={np.median(nacho):.4f}  "
+    print(f"    {nacho_label + ':':<9} mean={nacho.mean():.4f}  median={np.median(nacho):.4f}  "
           f"std={nacho.std():.4f}")
     print(f"    {baseline_label:<9} mean={baseline.mean():.4f}  "
           f"median={np.median(baseline):.4f}  std={baseline.std():.4f}")
@@ -218,3 +220,27 @@ def summarize(tag, nacho_runtimes, baseline_label, baseline_runtimes, failed):
     print(f"    % faster: {np.mean(speedup > 1.0) * 100:.1f}%")
     print(f"\n  Failures: {len(failed)} / {len(nacho)}  {failed if failed else ''}")
     print(rule)
+
+
+def summarize_speedups(tag, label, speedups, correct, ids):
+    """Print the distribution of one implementation's per-matrix speedups (e.g. default
+    over occupancy latency, paired by matrix). speedups has None where a measurement is
+    missing; correct says whether both measurements behind each were correct; ids name
+    the matrices. Statistics cover the speedups that are present and correct; the
+    missing and incorrect ones are counted, not dropped silently."""
+    present = [s is not None for s in speedups]
+    usable = [p and c for p, c in zip(present, correct)]
+    values = np.array([s for s, u in zip(speedups, usable) if u], dtype=float)
+    names = [i for i, u in zip(ids, usable) if u]
+    print(f"\n  OCCUPANCY SPEEDUP  [{tag}]  {label}")
+    print(f"    matrices: {len(speedups)}, used: {len(values)}, "
+          f"missing: {present.count(False)}, "
+          f"incorrect: {sum(p and not c for p, c in zip(present, correct))}")
+    if values.size == 0:
+        return
+    print(f"    Geomean: {np.exp(np.mean(np.log(values))):.4f}x   "
+          f"Median: {np.median(values):.4f}x")
+    print(f"    Min:     {values.min():.4f}x  ({names[int(values.argmin())]})")
+    print(f"    Max:     {values.max():.4f}x  ({names[int(values.argmax())]})")
+    print(f"    faster (>1x): {np.mean(values > 1) * 100:.1f}%   "
+          f"slower (<1x): {np.mean(values < 1) * 100:.1f}%")
