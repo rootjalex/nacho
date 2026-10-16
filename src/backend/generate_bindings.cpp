@@ -284,7 +284,7 @@ void generate_bindings(const BindingSpec &spec) {
     out << "#include \"nacho_types.h\"\n";
     out << "#include \"" << header << "\"\n";
     if (!spec.is_cpu) {
-        out << "\n#include <nanobind/stl/pair.h>\n";
+        out << "\n#include <optional>\n\n#include <nanobind/stl/optional.h>\n#include <nanobind/stl/pair.h>\n";
     }
     out << "\nnamespace {\n\n";
 
@@ -293,9 +293,15 @@ void generate_bindings(const BindingSpec &spec) {
         out << (i ? ", " : "") << "const " << operands[i].second.class_name << " &" << operands[i].first;
     }
     if (!spec.is_cpu) {
-        out << (operands.empty() ? "" : ", ") << "int32_t num_blocks, int32_t threads_per_block";
+        out << (operands.empty() ? "" : ", ")
+            << "std::optional<int32_t> num_blocks, std::optional<int32_t> threads_per_block";
     }
     out << ") {\n";
+    if (!spec.is_cpu) {
+        // A launch argument left out (None) comes from the kernel's occupancy-guided
+        // configuration.
+        out << "    const NachoLaunchConfig config = " << entry_point << "_launch_config();\n";
+    }
 
     out << "    auto result = " << entry_point << "(\n";
     for (size_t i = 0; i < operands.size(); ++i) {
@@ -309,7 +315,8 @@ void generate_bindings(const BindingSpec &spec) {
         out << (last ? "" : ",") << "\n";
     }
     if (!spec.is_cpu) {
-        out << "        num_blocks,\n        threads_per_block\n";
+        out << "        num_blocks.value_or(config.num_blocks),\n"
+            << "        threads_per_block.value_or(config.threads_per_block)\n";
     }
     out << "    );\n";
     out << "    return wrap_" << result_class.class_name << "_" << result_class.index_suffix
@@ -331,7 +338,7 @@ void generate_bindings(const BindingSpec &spec) {
         for (size_t i = 0; i < operands.size(); ++i) {
             out << (i ? "\"), nb::arg(\"" : "") << operands[i].first;
         }
-        out << "\"), nb::arg(\"num_blocks\") = 256, nb::arg(\"threads_per_block\") = 256";
+        out << "\"), nb::arg(\"num_blocks\") = nb::none(), nb::arg(\"threads_per_block\") = nb::none()";
     }
     out << ");\n";
     if (!spec.is_cpu) {

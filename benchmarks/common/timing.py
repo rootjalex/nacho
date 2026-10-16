@@ -90,13 +90,16 @@ def timer_for(device):
 
 
 def launch_args(device):
-    """Trailing arguments the generated GPU kernels take, empty on the CPU.
+    """Trailing launch arguments for a generated kernel call, empty on the CPU.
 
-    Spliced into a call as `kernel(a, b, *launch_args(device))`. The generated wrappers
-    carry their own defaults, so passing these explicitly is what keeps every script on
-    the geometry in config rather than on whatever the compiler emitted.
+    Spliced into a call as `kernel(a, b, *launch_args(device))`. On the GPU this is
+    config.FIXED_LAUNCH if set (both NACHO_NUM_BLOCKS and NACHO_THREADS_PER_BLOCK given),
+    otherwise nothing, so the wrapper launches at the kernel's occupancy-guided
+    configuration.
     """
-    return (config.NUM_BLOCKS, config.THREADS_PER_BLOCK) if device == "cuda" else ()
+    if device == "cuda" and config.FIXED_LAUNCH is not None:
+        return tuple(config.FIXED_LAUNCH)
+    return ()
 
 
 def parse_sweep_args(description, end_default=1600, gpu_only=False, add_arguments=None):

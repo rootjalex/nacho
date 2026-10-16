@@ -78,7 +78,7 @@ import config
 from common.compare import summarize, summarize_crossover, summarize_speedups, summary_file
 from common.parser import load_csc, matrix_list
 from common.plotter import OCCUPANCY_SPEEDUP_STYLES, plot_runtime, plot_scatter, plot_speedup
-from common.timing import flush_gpu_state, gpu_time, launch_args, parse_sweep_args
+from common.timing import flush_gpu_state, gpu_time, parse_sweep_args
 from common.csr import as_nacho_csr, to_baseline_csr
 from common.occupancy import OccupancyCSV, add_occupancy_argument, occupancy_speedups
 
@@ -476,7 +476,9 @@ def benchmark_spmv_sparse_x(start, end, save_and_plot=True, occupancy=False):
     one row per matrix, implementation, output and launch mode (see the module
     docstring)."""
 
-    launch = launch_args("cuda")
+    # The fixed grid, passed explicitly: launch_args() now passes nothing by default, and
+    # this script's standard launch is the one --occupancy compares against.
+    launch = (config.NUM_BLOCKS, config.THREADS_PER_BLOCK)
     occupancy_launch = occupancy_launches() if occupancy else None
     if occupancy_launch is not None:
         print("standard launch: %dx%d" % tuple(launch))

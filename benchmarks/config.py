@@ -64,9 +64,17 @@ TRIM = _int("TRIM", 2)
 # range of matrices it covers.
 SEED = _int("SEED", 42)
 
-# Default CUDA launch geometry for the generated GPU kernels.
+# CUDA launch geometry. By default every GPU kernel runs at its own occupancy-guided
+# configuration (the generated bindings' default). Setting both NACHO_NUM_BLOCKS and
+# NACHO_THREADS_PER_BLOCK forces this fixed grid (FIXED_LAUNCH) on every kernel instead,
+# for ablations.
 NUM_BLOCKS = _int("NUM_BLOCKS", 256)
 THREADS_PER_BLOCK = _int("THREADS_PER_BLOCK", 256)
+FIXED_LAUNCH = (
+    (NUM_BLOCKS, THREADS_PER_BLOCK)
+    if "NACHO_NUM_BLOCKS" in os.environ and "NACHO_THREADS_PER_BLOCK" in os.environ
+    else None
+)
 
 
 def require_dataset_dir(path, dataset, env_var):

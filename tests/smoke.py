@@ -452,9 +452,9 @@ CASES = [
 
 DEVICES = ["cpu", "cuda"]
 
-# Set by main(): when true, GPU kernels run with their occupancy-guided launch
-# configuration (<entry point>_launch_config()) instead of the 256x256 default.
-OCCUPANCY = False
+# Set by main(): when set, GPU kernels run at this fixed (num_blocks, threads_per_block)
+# instead of their default, occupancy-guided launch configuration.
+FIXED_LAUNCH = None
 
 
 def entry_point(name, device):
@@ -464,23 +464,19 @@ def entry_point(name, device):
 
 def kernel(name, device):
     entry = getattr(nacho, entry_point(name, device))
-    if OCCUPANCY and device != "cpu":
-        num_blocks, threads_per_block = launch_config(name)
+    if FIXED_LAUNCH is not None and device != "cpu":
+        num_blocks, threads_per_block = FIXED_LAUNCH
         return functools.partial(entry, num_blocks=num_blocks, threads_per_block=threads_per_block)
     return entry
 
 
-def launch_config(name):
-    return getattr(nacho, entry_point(name, "cuda") + "_launch_config")()
-
-
 def main():
-    global OCCUPANCY
+    global FIXED_LAUNCH
     failures = 0
-    # Each device at the default launch configuration, then the GPU again at the
-    # occupancy-guided one.
-    for device, occupancy in [(device, False) for device in DEVICES] + [("cuda", True)]:
-        OCCUPANCY = occupancy
+    # Each device at the default (on the GPU, occupancy-guided) launch configuration, then
+    # the GPU again at a fixed, explicitly passed grid.
+    for device, fixed in [(device, None) for device in DEVICES] + [("cuda", (256, 256))]:
+        FIXED_LAUNCH = fixed
         for name, run in CASES:
             kernel_name, _, variant = name.partition(" ")
             entry = entry_point(kernel_name, device)
@@ -489,8 +485,8 @@ def main():
                 print(f"  SKIP  {label} (not in this build)")
                 continue
             try:
-                if occupancy:
-                    label += " [occupancy %dx%d]" % launch_config(kernel_name)
+                if fixed is not None:
+                    label += " [fixed %dx%d]" % fixed
                 actual, expected = run(device)
             except Exception as error:  # noqa: BLE001 - report and keep going
                 print(f"  ERROR {label}: {type(error).__name__}: {error}")
