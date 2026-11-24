@@ -98,8 +98,11 @@ target_include_directories(nacho_ext PRIVATE
     ${CUDAToolkit_INCLUDE_DIRS}
 )
 
+# Whole-program device compilation (no -rdc). No translation unit references device code in
+# another, so separable compilation buys nothing, and in relocatable mode ptxas keeps every
+# global atomic add whose result is unused as ATOMG instead of lowering it to the cheaper REDG.
 set_target_properties(nacho_ext PROPERTIES
-    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_SEPARABLE_COMPILATION OFF
     POSITION_INDEPENDENT_CODE ON
 )
 
