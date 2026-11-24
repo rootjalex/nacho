@@ -78,6 +78,12 @@ set(NACHO_BASELINE_SRC
     "${NACHO_BASELINES_DIR}/spgemm/spgemm_cusparse.cu"
     "${NACHO_BASELINES_DIR}/spmspv/spmspv_baselines_nb.cpp"
     "${NACHO_BASELINES_DIR}/spmspv/spmspv_cusparse.cu"
+    "${NACHO_BASELINES_DIR}/spmspv/spmspv_common.cu"
+    "${NACHO_BASELINES_DIR}/spmspv/spmspv_esc.cu"
+    "${NACHO_BASELINES_DIR}/spmspv/spmspv_hash_esc_one_pass.cu"
+    "${NACHO_BASELINES_DIR}/spmspv/spmspv_hash_esc_two_pass.cu"
+    "${NACHO_BASELINES_DIR}/spmspv/spmspv_hash_dense.cu"
+    "${NACHO_BASELINES_DIR}/spmspv/spmspv_dense.cu"
 )
 
 # NOMINSIZE: nanobind otherwise appends -Os to every CXX source, which overrides the
