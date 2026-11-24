@@ -71,6 +71,12 @@ void test() {
         {"i", LevelFormat::Dense}
     }).named("DenseVector");
 
+    // A sparse vector over j (SpMSpV's x). Same level structure as s, so the same Python
+    // class.
+    Format s_j = Format::ordered({
+        {"j", LevelFormat::Compressed_unique}
+    }).named("SparseVector");
+
     // A full reduction contracts every dimension away, leaving a single value.
     Format scalar = Format::ordered({}).named("Scalar");
 
@@ -85,6 +91,7 @@ void test() {
     TensorType dcsr_f32 = TensorType(dcsr, dType::Float32);
     TensorType s_f32 = TensorType(s, dType::Float32);
     TensorType d_f32 = TensorType(d, dType::Float32);
+    TensorType s_j_f32 = TensorType(s_j, dType::Float32);
 
 
     Expr a_csr_ij = Tensor::make(csr_f32, "a");
@@ -105,6 +112,7 @@ void test() {
     Expr a_coo_ijk = Tensor::make(coo3d_f32, "a");
     Expr b_coo_ijk = Tensor::make(coo3d_f32, "b");
     Expr c_csr_ik = Tensor::make(csr3_f32, "c");
+    Expr x_sparse_j = Tensor::make(s_j_f32, "x");
 
 
     // Element-wise kernels.
@@ -141,6 +149,17 @@ void test() {
     Kernel("inner_prod").expr(Sum::make("i", Sum::make("j", Sum::make("k", a_csf_ijk * b_csf_ijk)))).emit();
 
     Kernel("inner_prod_coo").expr(Sum::make("i", Sum::make("j", Sum::make("k", a_coo_ijk * b_coo_ijk)))).emit();
+
+    // CSC SpMSpV with a sparse result: y(i) = sum_j A(i, j) x(j), A stored CSC (a CSR
+    // class over A^T's arrays), x and y sparse. Only the columns of A that x selects are
+    // visited. y's format is inferred: sparse in i, as i is sparse in A. Contributions to
+    // y(i) from different columns are combined by the scatter reduction
+    // (expand-sort-contract). y has no level outside i, so the contraction is a single
+    // segment, which the compiler radix sorts over the key bits of y's dimension.
+    Kernel("spmspv_sparse_y")
+        .expr(Sum::make("j", a_csc_ji * x_sparse_j))
+        .targets({Target::GPU})
+        .emit();
 
     Kernel("spgemm")
         .expr(Sum::make("j", a_csr_ij * b_csr_jk))
