@@ -12,10 +12,19 @@ namespace {
 // gives the output its offsets. Without one (e.g. SpMSpV, whose output is a single sparse level)
 // the whole intermediate is a single segment and the output has no offsets.
 //
+// The sort follows from the segments. With an outer level, cub::DeviceSegmentedSort sorts one
+// segment per outer coordinate. Without one, cub::DeviceRadixSort sorts the single segment across
+// the whole GPU, over all 32 key bits. The radix sort is stable; the
+// segmented sort need not be, so equal keys' values may be ordered differently by the two.
+//
 // TODO(atharvac): generalize to any scatter reduction. Supported so far: one summed
 // reduced loop, at most one dense level outside it and exactly one sparse level inside
 // it (spgemm/sssmm: dense-sparse-sparse -> dense-sparse; SpMSpV: sparse-sparse -> sparse).
 std::vector<std::string> scatter_reduction_lines(bool has_outer) {
+    // A single segment: device-wide radix sort.
+    // TODO(dshaaban): extend the device-wide radix sort to multiple segments by sorting
+    // (segment ID, key) pairs.
+    const bool radix = !has_outer;
     std::vector<std::string> lines;
     auto add = [&lines](std::initializer_list<const char *> chunk) {
         lines.insert(lines.end(), chunk.begin(), chunk.end());
@@ -62,9 +71,21 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
         "    size_t sort_bytes = 0;",
         "    cub::DoubleBuffer<index_t> probe_keys(nullptr, nullptr);",
         "    cub::DoubleBuffer<value_t> probe_values(nullptr, nullptr);",
-        "    cub::DeviceSegmentedSort::SortPairs(nullptr, sort_bytes, probe_keys, probe_values,",
-        "                                        contract_products, contract_rows,",
-        "                                        (index_t*)nullptr, (index_t*)nullptr, stream);",
+    });
+    if (radix) {
+        add({
+            "    // Over all the key bits: no bit-width specialization.",
+            "    cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, probe_keys, probe_values,",
+            "                                    contract_products, 0, (int)(sizeof(index_t) * 8), stream);",
+        });
+    } else {
+        add({
+            "    cub::DeviceSegmentedSort::SortPairs(nullptr, sort_bytes, probe_keys, probe_values,",
+            "                                        contract_products, contract_rows,",
+            "                                        (index_t*)nullptr, (index_t*)nullptr, stream);",
+        });
+    }
+    add({
         "",
         "    size_t scan_bytes = 0;",
         "    cub::DeviceScan::InclusiveSum(nullptr, scan_bytes, (int32_t*)nullptr, (int32_t*)nullptr, contract_products, stream);",
@@ -115,13 +136,24 @@ std::vector<std::string> scatter_reduction_lines(bool has_outer) {
     }
     add({
         "",
-        "    // Segmented Sort",
+        radix ? "    // Device-wide radix sort of the single segment" : "    // Segmented Sort",
         "    cub::DoubleBuffer<index_t> d_keys($INNER_INDICES$, contract_keys_alt);",
         "    cub::DoubleBuffer<value_t> d_vals($TEMP_VALUES$, contract_values_alt);",
-        "    cub::DeviceSegmentedSort::SortPairs(contract_scratch, scratch_bytes,",
-        "                                        d_keys, d_vals,",
-        "                                        contract_products, contract_rows,",
-        "                                        contract_segments, contract_segments + 1, stream);",
+    });
+    if (radix) {
+        add({
+            "    cub::DeviceRadixSort::SortPairs(contract_scratch, scratch_bytes, d_keys, d_vals,",
+            "                                    contract_products, 0, (int)(sizeof(index_t) * 8), stream);",
+        });
+    } else {
+        add({
+            "    cub::DeviceSegmentedSort::SortPairs(contract_scratch, scratch_bytes,",
+            "                                        d_keys, d_vals,",
+            "                                        contract_products, contract_rows,",
+            "                                        contract_segments, contract_segments + 1, stream);",
+        });
+    }
+    add({
         "",
         "    // Mark heads",
         "    int grid_products = (contract_products + threads_per_block - 1) / threads_per_block;",
