@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <stdexcept>
 
 // GPU SpMSpV baselines for comparison with Nacho's generated kernel:
 // cuSPARSE, ESC, HASH-ESC (one-pass and two-pass), HASH-DENSE and DENSE.
@@ -29,14 +28,6 @@ void gpu_spmspv_sparse_y_cusparse_f32(int m, int k, int *colOffsA,
                                     float *ValsX, int64_t nnzX,
                                     int *&IndsY, float *&ValsY,
                                     int64_t *nnzY);
-
-
-// Thrown by a hand-written entry point that is not implemented yet. spmspv_baselines_nb.cpp turns
-// it into Python's NotImplementedError, so a missing kernel fails loudly instead of returning a
-// wrong y.
-struct KernelNotImplemented : std::logic_error {
-    using std::logic_error::logic_error;
-};
 
 
 void gpu_spmspv_sparse_y_esc_f32(int32_t m, int32_t n,

@@ -67,15 +67,6 @@ gpu_spmspv_sparse_y_handwritten(const CSRGpu &a, const ArrayGPU<int32_t> &x_indi
 } // namespace
 
 void register_spmspv_baselines(nb::module_ &m) {
-    // A hand-written kernel that is not implemented yet raises NotImplementedError.
-    nb::register_exception_translator([](const std::exception_ptr &p, void *) {
-        try {
-            std::rethrow_exception(p);
-        } catch (const KernelNotImplemented &e) {
-            PyErr_SetString(PyExc_NotImplementedError, e.what());
-        }
-    });
-
     m.def("gpu_spmspv_sparse_y_cusparse_f32",
           &gpu_spmspv_sparse_y_cusparse);
     m.def("gpu_spmspv_sparse_y_esc_f32",
