@@ -4,7 +4,8 @@ Compares Nacho, cuSPARSE and hand-written reduction techniques on reproducible
 SuiteSparse and synthetic workloads.
 
 Each implementation is validated against a float64 reference before timing.
-Results and experiment metadata are saved to a timestamped directory.
+Results and experiment metadata are saved to a timestamped directory, followed
+by figure and statistics generation.
 
 Examples:
     python benchmarks/spmspv/bench.py --min-nnz 1000000
@@ -246,6 +247,22 @@ def variants(distributions, zipf_alphas):
             for alpha in (zipf_alphas if d == "zipf" else [workloads.ZIPF_ALPHA])]
 
 
+def plot(run_dir):
+    """This run's figures and statistics report (figures.py RUN_DIR), once timing is over. If the
+    figure checks refuse the selection (e.g. a wrong result), the results stay as written and the
+    command to draw them anyway is printed."""
+    import figures
+    try:
+        figures.main([str(run_dir)])
+    except SystemExit as stop:
+        if stop.code not in (None, 0):
+            print(f"\nNo figures drawn for {run_dir.name} (see above). The results are saved; to draw "
+                  f"them, fix the cause or accept it explicitly, e.g.\n"
+                  f"    python benchmarks/spmspv/figures.py {run_dir} --allow-missing",
+                  file=sys.stderr)
+            raise
+
+
 def matrices(args):
     """(A, info, position): position in the matrix list for --start/--end, else None."""
     if args.synthetic:
@@ -304,6 +321,8 @@ def main():
                         f"(default: all of them)")
     p.add_argument("--profile", action="store_true",
                    help="for nsys/ncu: profiler-bracketed calls, no timing, no results")
+    p.add_argument("--no-plot", action="store_true",
+                   help="do not draw this run's figures and statistics when done")
     args = p.parse_args()
 
     names = args.impl.split(",")
@@ -382,6 +401,8 @@ def main():
     if out:
         out.close()
         print(f"results: {out.name}")
+        if not args.no_plot:
+            plot(run_dir)
 
 
 if __name__ == "__main__":
