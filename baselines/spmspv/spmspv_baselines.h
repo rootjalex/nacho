@@ -46,6 +46,18 @@ void gpu_spmspv_sparse_y_esc_f32(int32_t m, int32_t n,
                                 int32_t *&y_indices, float *&y_values, int64_t &nnz_y);
 
 
+void gpu_spmspv_sparse_y_esc_full_bits_f32(int32_t m, int32_t n,
+                                          const int32_t *col_offsets, const int32_t *row_indices,
+                                          const float *values, int64_t nnz_a,
+                                          const int32_t *x_indices, const float *x_values, int64_t nnz_x,
+                                          int32_t *&y_indices, float *&y_values, int64_t &nnz_y);
+
+
+// Radix sort end_bit for output dimension m.
+int spmspv_sparse_y_esc_end_bit(int32_t m);
+int spmspv_sparse_y_esc_full_bits_end_bit(int32_t m);
+
+
 void gpu_spmspv_sparse_y_hash_esc_one_pass_f32(int32_t m, int32_t n,
                                               const int32_t *col_offsets, const int32_t *row_indices,
                                               const float *values, int64_t nnz_a,

@@ -80,6 +80,10 @@ void register_spmspv_baselines(nb::module_ &m) {
           &gpu_spmspv_sparse_y_cusparse);
     m.def("gpu_spmspv_sparse_y_esc_f32",
           &gpu_spmspv_sparse_y_handwritten<gpu_spmspv_sparse_y_esc_f32>);
+    m.def("gpu_spmspv_sparse_y_esc_full_bits_f32",
+          &gpu_spmspv_sparse_y_handwritten<gpu_spmspv_sparse_y_esc_full_bits_f32>);
+    m.def("spmspv_sparse_y_esc_end_bit", &spmspv_sparse_y_esc_end_bit);
+    m.def("spmspv_sparse_y_esc_full_bits_end_bit", &spmspv_sparse_y_esc_full_bits_end_bit);
     m.def("gpu_spmspv_sparse_y_hash_esc_one_pass_f32",
           &gpu_spmspv_sparse_y_handwritten<gpu_spmspv_sparse_y_hash_esc_one_pass_f32>);
     m.def("gpu_spmspv_sparse_y_hash_esc_two_pass_f32",
@@ -88,6 +92,7 @@ void register_spmspv_baselines(nb::module_ &m) {
           &gpu_spmspv_sparse_y_handwritten<gpu_spmspv_sparse_y_hash_dense_f32>);
     m.def("gpu_spmspv_sparse_y_dense_f32",
           &gpu_spmspv_sparse_y_handwritten<gpu_spmspv_sparse_y_dense_f32>);
+
 }
 
 } // namespace baselines
