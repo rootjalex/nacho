@@ -18,6 +18,7 @@ namespace spmspv {
 
 constexpr cudaStream_t DEFAULT_STREAM = nullptr;
 constexpr int32_t BLOCK_SIZE = 256;
+constexpr int32_t WARP_SIZE = 32; // always 32 on NVIDIA GPUs.
 
 } // namespace spmspv
 
@@ -36,6 +37,13 @@ struct Partition {
     int32_t W;    // total work to be done in stage 2, T[nnz_x]
 };
 
+// Sparse vector representation: crd and val are allocated with cudaMallocAsync, crd is sorted.
+struct SparseVector {
+    int32_t* crd = nullptr;
+    float* val = nullptr;
+    int32_t nnz = 0;
+};
+
 // ============================================================
 // Host Functions (defined in spmspv_common.cu)
 // ============================================================
@@ -48,6 +56,7 @@ int32_t reduce_by_key(const int32_t* sorted_keys, const float* sorted_vals,
                       int32_t* out_keys, float* out_vals,
                       int32_t count);
 int32_t sort_and_reduce(int32_t* keys, float* vals, int32_t count, int end_bit);
+SparseVector compress(const float* w, int32_t m);
 
 // ============================================================
 // Execute (LBS Stage 2) - ESC / DENSE Implementations ONLY

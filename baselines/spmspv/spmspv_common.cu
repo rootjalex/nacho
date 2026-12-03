@@ -3,6 +3,8 @@
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_reduce.cuh>
+#include <cuda/std/algorithm>
+#include <cuda/std/bit>
 #include <cuda/std/functional>
 
 namespace spmspv {
@@ -129,6 +131,89 @@ int32_t sort_and_reduce(int32_t* keys, float* vals, int32_t count, int end_bit) 
     gpu_free(sorted_vals);
 
     return h_nnz_y;
+}
+
+// ============================================================
+// Dense to Sparse Conversion
+// ============================================================
+
+// Count the number of non-zero entries in the dense vector w and store the
+// results in masks and counts.
+__global__ void count_kernel(const float* __restrict__ w, int32_t m, uint32_t* __restrict__ masks,
+                             int32_t* __restrict__ counts) {
+    const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t mask = __ballot_sync(0xffffffff, i < m && w[i] != 0);
+    if (i < m && i % warpSize == 0) {
+        masks[i / warpSize] = mask;
+        counts[i / warpSize] = cuda::std::popcount(mask);
+    }
+}
+
+// Emit the non-zero entries of the dense vector w into the sparse vector y.
+__global__ void emit_kernel(const float* __restrict__ w, const uint32_t* __restrict__ masks,
+                            const int32_t* __restrict__ offsets, int32_t n_warps,
+                            int32_t nnz, int32_t* __restrict__ crd, float* __restrict__ val) {
+    // Emit: thread o writes the o-th nonzero of w
+    const int32_t o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= nnz) {
+        return;
+    }
+
+    const int32_t warp =
+        cuda::std::upper_bound(offsets, offsets + n_warps, o) - offsets - 1;
+    // Lane of the (o - offsets[warp])-th nonzero in the warp
+    const int32_t lane = __fns(masks[warp], 0, o - offsets[warp] + 1);
+    const int32_t i = warp * warpSize + lane;
+    crd[o] = i;
+    val[o] = w[i];
+}
+
+// Compress a dense vector w into a sparse vector.
+SparseVector compress(const float* w, int32_t m) {
+    // Returns the nonzeros of the dense vector w (m entries, on the GPU)
+    const int32_t n_warps = (m + WARP_SIZE - 1) / WARP_SIZE;
+    uint32_t* masks = gpu_alloc<uint32_t>(n_warps);
+    // offsets[warp] receives the warp's count; offsets[n_warps] = 0. The in-place
+    // exclusive scan of offsets[0..n_warps] then makes offsets[warp] the number
+    // of nonzeros before the warp, and offsets[n_warps] the total.
+    int32_t* offsets = gpu_alloc<int32_t>(n_warps + 1);
+
+    // Count
+    const uint32_t count_blocks = (m + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    count_kernel<<<count_blocks, BLOCK_SIZE, 0, DEFAULT_STREAM>>>(w, m, masks,
+                                                                  offsets);
+    CHECK_CUDA(cudaGetLastError());
+    // The last count is 0, so the last offset is the total
+    CHECK_CUDA(cudaMemsetAsync(offsets + n_warps, 0, sizeof(int32_t), DEFAULT_STREAM));
+
+    // In-place exclusive prefix scan of the counts into offsets.
+    size_t temp_bytes = 0;
+    CHECK_CUDA(cub::DeviceScan::ExclusiveSum(
+        nullptr, temp_bytes, offsets, offsets, n_warps + 1, DEFAULT_STREAM));
+    char* temp = gpu_alloc<char>(temp_bytes);
+    CHECK_CUDA(cub::DeviceScan::ExclusiveSum(temp, temp_bytes, offsets, offsets,
+                                             n_warps + 1, DEFAULT_STREAM));
+
+    // Get allocation size.
+    SparseVector z;
+    CHECK_CUDA(cudaMemcpyAsync(&z.nnz, offsets + n_warps, sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, DEFAULT_STREAM));
+    CHECK_CUDA(cudaStreamSynchronize(DEFAULT_STREAM));
+
+    // Emit
+    if (z.nnz > 0) {
+        z.crd = gpu_alloc<int32_t>(z.nnz);
+        z.val = gpu_alloc<float>(z.nnz);
+        const uint32_t emit_blocks = (z.nnz + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        emit_kernel<<<emit_blocks, BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
+            w, masks, offsets, n_warps, z.nnz, z.crd, z.val);
+        CHECK_CUDA(cudaGetLastError());
+    }
+
+    gpu_free(masks);
+    gpu_free(offsets);
+    gpu_free(temp);
+    return z;
 }
 
 } // namespace spmspv
