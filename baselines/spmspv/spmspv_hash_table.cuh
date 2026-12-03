@@ -38,6 +38,9 @@ __device__ __forceinline__ uint32_t hash_slot(int32_t key) {
 // ============================================================
 
 // Inserts a key-value pair into the hash table. Returns true if the key is new to the table, false if it was already there.
+// NUMERIC = false: insert keys only (HASH-ESC two-pass's symbolic phase).
+// NUMERIC = true: insert keys and aggregate values.
+template <bool NUMERIC = true>
 __device__ __forceinline__ bool hash_insert(int32_t* __restrict__ hash_keys, float* __restrict__ hash_values, int32_t key, float value) {
     uint32_t slot = hash_slot(key);
 
@@ -45,8 +48,10 @@ __device__ __forceinline__ bool hash_insert(int32_t* __restrict__ hash_keys, flo
         int32_t old_key = atomicCAS(&hash_keys[slot], EMPTY_KEY, key);
 
         if (old_key == EMPTY_KEY || old_key == key) {
-            // We successfully inserted the key into the hash table.
-            atomicAdd(&hash_values[slot], value);
+            // We successfully inserted the key into the hash table. Only the numeric phase aggregates values.
+            if constexpr (NUMERIC) {
+                atomicAdd(&hash_values[slot], value);
+            }
             return old_key == EMPTY_KEY; // Return true if we inserted a new key, false if we updated an existing key.
         }
 
@@ -61,10 +66,14 @@ __device__ __forceinline__ bool hash_insert(int32_t* __restrict__ hash_keys, flo
 // Clears the hash table by setting all keys to EMPTY_KEY and all values to 0.0f.
 // Threads clear the hash table in a block-strided manner.
 // Synchronization is used to ensure that all threads have completed clearing the hash table before proceeding.
+// NUMERIC = false: clear keys only.
+template <bool NUMERIC = true>
 __device__ __forceinline__ void clear_hash_table(int32_t* __restrict__ hash_keys, float* __restrict__ hash_values) {
     for (int s = threadIdx.x; s < HASH_CAPACITY; s += blockDim.x) {
         hash_keys[s] = EMPTY_KEY;
-        hash_values[s] = 0.0f;
+        if constexpr (NUMERIC) {
+            hash_values[s] = 0.0f;
+        }
     }
     __syncthreads();
 }
