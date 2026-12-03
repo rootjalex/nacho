@@ -41,6 +41,13 @@ struct Partition {
 // ============================================================
 
 Partition partition(const int32_t* __restrict__ col_offsets, const int32_t* __restrict__ x_indices, int64_t nnz_x);
+void sort_by_key(const int32_t* keys, const float* vals,
+                 int32_t* sorted_keys, float* sorted_vals,
+                 int32_t count, int end_bit);
+int32_t reduce_by_key(const int32_t* sorted_keys, const float* sorted_vals,
+                      int32_t* out_keys, float* out_vals,
+                      int32_t count);
+int32_t sort_and_reduce(int32_t* keys, float* vals, int32_t count, int end_bit);
 
 // ============================================================
 // Execute (LBS Stage 2) - ESC / DENSE Implementations ONLY
